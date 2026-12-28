@@ -1,0 +1,48 @@
+namespace desk
+
+/// Runs busctl against the bus while this thread serves the icon.
+fn ask_tray(t: Tray, address: str, args: [str], mut got: Vec<TrayOrder>) -> str needs { Dbus, std.sys.Process, std.tasks.Tasks } {
+    let cmd = std.sys.command("busctl")
+    cmd.env = .Some(["PATH=/usr/bin", "DBUS_SESSION_BUS_ADDRESS=$address"])
+    for a in ["--user", "--timeout=5", "--json=short"] { std.sys.arg(mut cmd, a) }
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    scope {
+        let client = fork { try { std.sys.Process.run(cmd)?.stdout.clone() } catch {
+            std.sys.Nonzero { output } => "failed: ${output.stderr}",
+            std.sys.IoError { .. } => "failed: io",
+        } }
+        for _ in 0..60 {
+            if t.next() is .Some(order) { got.push(order) }
+            std.tasks.sleep(std.time.millis(5)) ?? ()
+        }
+        client.join_ok()
+    }
+}
+
+test "the tray icon has a menu, and its orders arrive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Dbus } {
+        let (address, pid) = private_bus()?
+        defer stop(pid)
+        let t = tray_at(address)?
+        defer t.close()
+        // Nobody on this bus shows icons.
+        assert !t.there() && t.fd() >= 0
+        t.show(TrayState { title: "Song — Ana", playing: true, shown: true, words: "Hide Bleedzer\nShow Bleedzer\nPause\nPlay\nNext\nPrevious\nQuit\n\nVolume up\nVolume down\nMute" })
+        let got: Vec<TrayOrder> = []
+        let at = [address.clone()]
+        // The first client of the bus is ":1.0".
+        let menu = ask_tray(t, at[0], ["call", ":1.0", "/MenuBar", "com.canonical.dbusmenu", "GetLayout", "iias", "0", "9", "0"], mut got)
+        for want in ["Hide Bleedzer", "Pause", "Next", "Previous", "Quit", "Volume up", "Volume down", "Mute", "separator", "visible"] { assert menu.contains(want) }
+        let tip = ask_tray(t, at[0], ["get-property", ":1.0", "/StatusNotifierItem", "org.kde.StatusNotifierItem", "ToolTip"], mut got)
+        assert tip.contains("Song — Ana")
+        let icon = ask_tray(t, at[0], ["get-property", ":1.0", "/StatusNotifierItem", "org.kde.StatusNotifierItem", "IconPixmap"], mut got)
+        assert icon.contains("32,32")
+        assert got.is_empty()
+        let _ = ask_tray(t, at[0], ["call", ":1.0", "/StatusNotifierItem", "org.kde.StatusNotifierItem", "Activate", "ii", "0", "0"], mut got)
+        let _ = ask_tray(t, at[0], ["call", ":1.0", "/MenuBar", "com.canonical.dbusmenu", "Event", "isvu", "5", "clicked", "s", "", "0"], mut got)
+        let _ = ask_tray(t, at[0], ["call", ":1.0", "/MenuBar", "com.canonical.dbusmenu", "Event", "isvu", "12", "clicked", "s", "", "0"], mut got)
+        // Without a song there is nothing to give a heart to.
+        let _ = ask_tray(t, at[0], ["call", ":1.0", "/MenuBar", "com.canonical.dbusmenu", "Event", "isvu", "9", "clicked", "s", "", "0"], mut got)
+        assert got == [TrayOrder.Window, TrayOrder.Quit, TrayOrder.Mute]
+    }
+}

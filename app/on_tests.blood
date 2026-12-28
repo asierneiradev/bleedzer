@@ -1,0 +1,985 @@
+namespace bleedzer
+
+priv fn send(mut s: State, move m: Msg) {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    on(mut s, move m, mut cmds)
+}
+
+priv fn signed() -> State {
+    let s = State {}
+    s.hear(.SignedIn(pretend_account()))
+    let _ = std.mem.replace(mut s.out, [])
+    s
+}
+
+priv fn sent(mut s: State) -> Vec<str> {
+    let names: Vec<str> = []
+    let batch = std.mem.replace(mut s.out, [])
+    for o in move batch {
+        names.push(match move o {
+            .Ask(a) => match move a {
+                .SignIn(_) => "sign-in"
+                .BeginSignIn => "begin"
+                .CancelSignIn => "cancel"
+                .Open { from, .. } => "open $from"
+                .Look(_) => "look"
+                .SignInAgain => "again"
+                .Words(_) => "words"
+                .Love { .. } => "love"
+                _ => "ask"
+            }
+            .Deck(d) => match move d {
+                .Play { at, .. } => "play $at"
+                .Seek { ms } => "seek $ms"
+                .SignedIn(_) => "deck-in"
+                _ => "deck"
+            }
+        })
+    }
+    names
+}
+
+test "a page asks to be loaded, and Back goes where it came from" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    assert s.loading && s.place == .Loved && sent(mut s) == ["look"]
+    send(mut s, .Back)
+    assert s.place == .Home && sent(mut s) == ["look"]
+    // What is waited for is not dropped when another page is asked for.
+    send(mut s, .PlayPlace(.Album("1")))
+    send(mut s, .QuickTab(1))
+    assert sent(mut s) == ["open 0", "open 0"]
+}
+
+test "a page that is not the one shown is dropped" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Album("1"))))
+    assert s.page.is_none() && s.loading
+    s.hear(.Here(pretend_page(.Loved)))
+    assert s.page.is_some() && !s.loading
+}
+
+test "a long list scrolls to its last row and asks for more near the end, once" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    let _ = sent(mut s)
+    send(mut s, .ScrollTo(1.0))
+    send(mut s, .ScrollBy(5000.0))
+    assert s.scroll == s.max_scroll()
+    assert sent(mut s) == ["open 2000"]
+    let (first, end) = s.visible(2000)
+    assert end == 2000 && first < end && (end - first).to_f32() * TRACK_H <= s.list_view().0 + TRACK_H
+    s.hear(.More { place: .Loved, from: 2000, tracks: pretend_page(.Loved).tracks })
+    assert s.page.map { move p => p.tracks.len() } == .Some(4000)
+}
+
+test "a page scrolls away its header first, and then its rows by the point" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    send(mut s, .ScrollBy(100.0))
+    let at = s.list_at(2000)
+    assert at.first == 0 && at.anchor == 0 && at.top == -100.0
+    send(mut s, .ScrollBy(HEAD_H - 100.0 + TRACK_H * 3.0 + 10.0))
+    let past = s.list_at(2000)
+    assert past.first == 4 && past.anchor == 4 && past.top == -10.0 && s.visible(2000).0 == 3
+}
+
+test "the browser sign-in can be waited for, cancelled, or fail" {
+    let s = State {}
+    send(mut s, .BeginSignIn)
+    assert s.waiting && sent(mut s) == ["begin"]
+    send(mut s, .CancelSignIn)
+    assert !s.waiting && sent(mut s) == ["cancel"]
+    send(mut s, .BeginSignIn)
+    let _ = sent(mut s)
+    s.hear(.Failed { place: .None, why: "Time ran out" })
+    assert !s.waiting && s.why == "Time ran out" && s.screen == .SignIn
+}
+
+test "pasting the arl while waiting cancels the browser first, and the field forgets it" {
+    let s = State {}
+    send(mut s, .BeginSignIn)
+    let _ = sent(mut s)
+    send(mut s, .ArlTyped("secreto"))
+    assert masked(s.arl) == "•••••••"
+    send(mut s, .ArlSubmit)
+    assert s.arl == "" && !s.waiting && sent(mut s) == ["cancel", "sign-in", "deck-in"]
+}
+
+test "a masked field keeps what was typed before" {
+    assert unmask("", "abc") == "abc"
+    assert unmask("abc", "•••d") == "abcd"
+    assert unmask("abc", "••") == "ab"
+    assert unmask("abc", "") == ""
+}
+
+test "loving a song marks it at once, wherever it shows" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    s.told(.Now(model.Playing { track: .Some(pretend_page(.Loved).tracks[0].clone()) }))
+    let _ = sent(mut s)
+    send(mut s, .Love { track: "1000", on: true })
+    assert sent(mut s) == ["love"]
+    let .Some(p) = s.page else { assert false; return }
+    let .Some(t) = s.playing.track else { assert false; return }
+    assert p.tracks[0].loved && t.loved
+}
+
+test "an unplayable song is not sent to the player, and seeking stays inside the song" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    let _ = sent(mut s)
+    send(mut s, .PlayRow(7))
+    assert sent(mut s) == [] && !s.toast.is_empty()
+    send(mut s, .PlayRow(2))
+    assert sent(mut s) == ["play 2"]
+    s.told(.Now(model.Playing { track: .Some(pretend_page(.Loved).tracks[0].clone()), at_ms: 2000, total_ms: 100000 }))
+    send(mut s, .SeekBy(-5000))
+    send(mut s, .SeekTo(2.0))
+    assert sent(mut s) == ["seek 0", "seek 100000"]
+}
+
+test "the words are asked for when their panel shows a new song" {
+    let s = signed()
+    s.told(.Now(model.Playing { track: .Some(pretend_page(.Loved).tracks[0].clone()) }))
+    send(mut s, .Show(.Words))
+    assert sent(mut s) == ["words"]
+    s.told(.Now(model.Playing { track: .Some(pretend_page(.Loved).tracks[0].clone()), at_ms: 1000 }))
+    assert sent(mut s) == []
+}
+
+test "the ring fills until the first line with words" {
+    let lines = [model.Verse { ms: 0, words: "" }, model.Verse { ms: 8000, words: "a" }, model.Verse { ms: 9000, words: "b" }]
+    assert intro(lines, 0) == (1, 0.0) && intro(lines, 2000) == (1, 0.25) && intro(lines, 8000) == (1, 1.0)
+    let none: Vec<model.Verse> = []
+    assert intro(none, 0) == (0, 1.0)
+}
+
+test "the sung line, the clock and the zoom limits" {
+    let .Timed(lines) = pretend_words() else { assert false; return }
+    assert verse_at(lines, 0) == 0 && verse_at(lines, 58000) == 6
+    assert clock(0) == "00:00" && clock(61000) == "01:01" && clock(3661000) == "1:01:01"
+    let s = State {}
+    for _ in 0..20 { send(mut s, .Zoom(.In)) }
+    assert s.zoom == ZOOM_MAX
+}
+
+test "only the pictures on screen are asked for, once" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    let wanted = s.wanted()
+    assert !wanted.is_empty() && wanted.len() < 30
+    for w in wanted { s.images.insert(cover_key(w.url, w.size), ui.ImageId.none()) }
+    assert s.wanted().is_empty()
+}
+
+test "the shuffle of the library brings songs of its own and plays them mixed, staying on the page" {
+    let s = signed()
+    send(mut s, .ShuffleLibrary)
+    assert sent(mut s) == ["open 0"] && s.place == .Home
+    s.hear(.Here(pretend_page(.Mix("library"))))
+    let names = sent(mut s)
+    assert names.len() == 2 && names[0] == "deck" && names[1].starts_with("play ") && s.playing.shuffle
+    s.hear(.Here(pretend_page(.Mix("library"))))
+    assert sent(mut s) == []
+}
+
+test "a playlist needs a name, and pinning twice takes away" {
+    let s = signed()
+    send(mut s, .Over(.NewList))
+    send(mut s, .MakeList)
+    assert s.over is .NewList && sent(mut s) == []
+    send(mut s, .ListName("  Viaje "))
+    send(mut s, .MakeList)
+    assert s.over is .Nothing && sent(mut s) == ["ask"]
+    let c = model.Card { place: .Album("1"), title: "Uno" }
+    send(mut s, .Pin(c.clone()))
+    assert s.pinned(.Album("1"))
+    send(mut s, .Pin(c))
+    assert s.pins.is_empty()
+}
+
+test "a filter leaves only the rows that match, and each still plays its own song" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    let _ = sent(mut s)
+    send(mut s, .Filter("SHORE"))
+    assert s.rows() > 0 && s.rows() < 2000
+    let .Some(p) = s.page else { assert false; return }
+    for i in 0..s.rows() { assert p.tracks[s.row_at(i)].title.contains("Shore") }
+    send(mut s, .Filter("zzz"))
+    assert s.rows() == 0
+    send(mut s, .Filter(""))
+    assert s.rows() == 2000 && s.row_at(9) == 9
+}
+
+test "the queue scrolls to its last row" {
+    let s = signed()
+    s.told(.Queue { tracks: pretend_page(.Loved).tracks, at: 500 })
+    send(mut s, .Show(.Queue))
+    assert s.queue_part().first == 501
+    send(mut s, .QueueTo(1.0))
+    assert s.queue_part().end == 2001
+    let _ = sent(mut s)
+    s.told(.Queue { tracks: [], at: 0 })
+    let at = s.queue_part()
+    assert at.first >= at.end
+}
+
+test "the tray hides the window and brings it back, and starting the app again does too" {
+    let s = signed()
+    send(mut s, .Hide)
+    assert s.hidden
+    send(mut s, .Tray(.Window))
+    assert !s.hidden
+    send(mut s, .Tray(.Window))
+    s.hear(.Raise)
+    assert !s.hidden && sent(mut s) == []
+}
+
+test "another language reaches the library, and the account comes again without losing what is being written" {
+    let s = signed()
+    send(mut s, .Nav(.Account))
+    s.hear(.Here(pretend_page(.Account)))
+    send(mut s, .OwnName("Eva"))
+    let _ = sent(mut s)
+    send(mut s, .Speak(.Es))
+    assert s.look.tr("Close") == "Cerrar" && s.settings().lang == .Es
+    assert sent(mut s) == ["ask", "look"]
+    s.hear(.Here(pretend_page(.Account)))
+    assert s.draft.name == "Eva"
+    // The colours keep the language.
+    send(mut s, .Light(true))
+    assert s.look.lang == .Es
+    // Without an account there is nothing of it to ask for.
+    let guest = State {}
+    send(mut guest, .Nav(.Account))
+    send(mut guest, .Speak(.Es))
+    assert !guest.loading && guest.error.is_empty() && sent(mut guest) == ["ask"]
+}
+
+test "what a thread says is translated when it arrives" {
+    let s = signed()
+    s.look.lang = .Es
+    s.hear(.Done("Close"))
+    assert s.toast == "Cerrar"
+    s.told(.Broke { title: "Uno", why: "{} songs", with: "3" })
+    assert s.toast.contains("Uno") && s.toast.contains("3 canciones")
+}
+
+test "resetting the settings leaves the volume and the pins alone" {
+    let s = signed()
+    s.pins = [model.Card { place: .Flow, title: "Flow" }]
+    s.playing.volume = 0.3
+    for m in [Msg.CloseToTray(true), Msg.StartInTray(true), Msg.Curve(2), Msg.Notifications(false), Msg.Quality(.Mp3_128)] { send(mut s, m.clone()) }
+    send(mut s, .ResetSettings)
+    assert !s.close_to_tray && !s.start_in_tray && s.curve == 1 && !s.curve_own && s.notifications && s.quality == .Flac
+    assert s.pins.len() == 1 && s.playing.volume == 0.3
+}
+
+test "a queue that runs short is refilled without touching the page" {
+    let s = signed()
+    send(mut s, .Nav(.Home))
+    let _ = sent(mut s)
+    s.told(.Short { place: .Loved, from: 100 })
+    assert s.out.len() == 1 && s.out[0] is .Ask(_)
+    let _ = std.mem.replace(mut s.out, [])
+    s.hear(.Refilled { place: .Loved, from: 100, tracks: [], total: 100 })
+    assert sent(mut s) == ["deck"] && s.place == .Home && s.page.is_none()
+}
+
+test "the songs of a search ask for more when scrolled to the end" {
+    let s = signed()
+    send(mut s, .Nav(.Search("a")))
+    let page = pretend_page(.Search("a"))
+    page.total = page.tracks.len() + 100
+    let have = page.tracks.len()
+    s.hear(.Here(page))
+    let _ = sent(mut s)
+    assert s.layout() == .Shelves
+    send(mut s, .Tab(1))
+    send(mut s, .ScrollTo(1.0))
+    assert sent(mut s) == ["open $have"]
+}
+
+test "a shuffled start hands over the whole list and starts on a song that can play" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    let page = pretend_page(.Loved)
+    let n = page.tracks.len()
+    for i in 1..n { page.tracks[i].playable = false }
+    s.hear(.Here(page))
+    let _ = sent(mut s)
+    send(mut s, .ShufflePage)
+    let batch = std.mem.replace(mut s.out, [])
+    assert batch.len() == 2 && batch[1] is .Deck(.Play { at: 0, .. })
+    let .Deck(.Play { tracks, .. }) = batch[1] else { assert false; return }
+    assert tracks.len() == n
+}
+
+priv fn on_list() -> State {
+    let s = signed()
+    send(mut s, .Nav(.Playlist("0")))
+    s.hear(.Here(pretend_page(.Playlist("0"))))
+    let _ = std.mem.replace(mut s.out, [])
+    s
+}
+
+test "a song taken out goes at once, with its copies, the filter and the total following" {
+    let s = on_list()
+    let page = pretend_page(.Playlist("0"))
+    page.tracks.push(page.tracks[0].clone())
+    page.total = 200
+    s.hear(.Here(page.clone()))
+    let t = page.tracks[0].clone()
+    let had = page.tracks.len()
+    assert s.removable(t) == .Some("0")
+    send(mut s, .Filter(t.title.clone()))
+    let shown = s.rows()
+    send(mut s, .RemoveFrom { playlist: "0", track: t.id.clone() })
+    let .Some(p) = s.page else { assert false; return }
+    assert p.tracks.len() == had - 2 && p.total == 198 && s.rows() == shown - 2 && s.removable(t).is_none()
+    // A stretch asked for before that no longer fits.
+    s.hear(.More { place: .Playlist("0"), from: had, tracks: page.tracks.clone() })
+    assert s.page.map { move x => x.tracks.len() } == .Some(had - 2)
+}
+
+test "only a playlist of the person's own has its songs taken out" {
+    let s = signed()
+    send(mut s, .Nav(.Playlist("2")))
+    s.hear(.Here(pretend_page(.Playlist("2"))))
+    assert s.removable(pretend_page(.Playlist("2")).tracks[0]).is_none()
+    send(mut s, .EditList)
+    assert s.over is .Nothing
+}
+
+test "editing fills the dialog in and keeps the list private" {
+    let s = on_list()
+    send(mut s, .Over(.PageMenu { x: 100.0, y: 200.0 }))
+    send(mut s, .EditList)
+    assert s.over is .NewList && s.list_name == "Night driving" && s.list_kind == 1 && !s.list_about.is_empty()
+    send(mut s, .ListName("Otra"))
+    send(mut s, .MakeList)
+    let kept = false
+    for o in s.out { if o is .Ask(.EditPlaylist { id, title, kind, .. }) { kept = id == "0" && title == "Otra" && kind == 1 } }
+    assert kept && s.over is .Nothing
+    send(mut s, .Over(.NewList))
+    assert s.list_id == "" && s.list_name == ""
+}
+
+test "a deleted playlist leaves the sidebar, the pins and the way back" {
+    let s = signed()
+    s.hear(.Here(pretend_page(.Playlists)))
+    s.pins = [model.Card { place: .Playlist("0"), title: "x" }]
+    send(mut s, .Nav(.Playlist("0")))
+    send(mut s, .Nav(.Playlists))
+    send(mut s, .Nav(.Playlist("0")))
+    s.hear(.Deleted("0"))
+    assert s.place == .Playlists && s.pins.is_empty() && !s.is_mine("0") && s.mine.len() == 6
+    for l in s.back { assert l.place != .Playlist("0") }
+    assert s.back[s.back.len() - 1].place != .Playlists
+}
+
+test "suggestions are asked one at a time, and only those for what is typed are shown" {
+    let s = signed()
+    send(mut s, .SearchTyped("d"))
+    assert s.out.is_empty()
+    send(mut s, .SearchTyped("da"))
+    send(mut s, .SearchTyped("daf"))
+    assert s.out.len() == 1 && sent(mut s) == ["ask"]
+    s.hear(.Suggested { of: "da", words: ["David"] })
+    assert s.suggestions.is_empty() && s.out.len() == 1 && sent(mut s) == ["ask"]
+    s.hear(.Suggested { of: "daf", words: ["a", "b", "c", "d", "e", "f", "g", "h"] })
+    assert s.suggestions.len() == 8 && s.out.is_empty()
+    send(mut s, .Suggestion("Daft Punk"))
+    assert s.place == .Search("Daft Punk") && s.search == "Daft Punk" && s.suggestions.is_empty()
+    let _ = sent(mut s)
+    // Escape with the list up closes it, and the answer on its way does not bring it back.
+    send(mut s, .SearchTyped("daft"))
+    s.hear(.Suggested { of: "daft", words: ["x"] })
+    send(mut s, .SearchTyped("daft p"))
+    send(mut s, .Escape)
+    s.hear(.Suggested { of: "daft p", words: ["y"] })
+    assert s.suggestions.is_empty() && s.place == .Search("Daft Punk")
+}
+
+test "a pasted link opens instead of being searched" {
+    let s = signed()
+    send(mut s, .SearchTyped("https://www.deezer.com/es/album/302127"))
+    assert s.out.is_empty()
+    send(mut s, .SearchSubmit)
+    assert s.place == .Album("302127") && sent(mut s) == ["look"]
+    send(mut s, .SearchTyped("deezer.com/track/3135556"))
+    send(mut s, .SearchSubmit)
+    assert s.place == .Album("302127") && s.out.len() == 1
+    assert s.out[0] is .Ask(.Link("deezer.com/track/3135556"))
+}
+
+test "not interested tells Deezer and skips the song that plays" {
+    let s = signed()
+    s.playing.track = .Some(made_song(1))
+    send(mut s, .Dislike("nope"))
+    assert sent(mut s) == ["ask"]
+    send(mut s, .Dislike(made_song(1).id))
+    assert sent(mut s) == ["deck", "ask"]
+}
+
+test "the curve is linear until a power is chosen, and half a number changes nothing" {
+    let s = signed()
+    assert s.curve == 1 && !s.curve_own
+    send(mut s, .CurveOwn)
+    assert s.curve == 4 && s.curve_own && s.curve_text == "4"
+    let cases: Vec<(str, str, u64)> = [("", "", 4), ("0", "0", 4), ("1", "1", 1), ("12", "12", 12), ("12a", "12", 12), ("123", "12", 12)]
+    for (typed, text, curve) in cases {
+        send(mut s, .CurveTyped(typed.clone()))
+        assert s.curve_text == text && s.curve == curve && s.curve_own
+    }
+    send(mut s, .Curve(1))
+    assert s.curve == 1 && !s.curve_own
+}
+
+test "explicit content offers only what Deezer lets the account have" {
+    let s = signed()
+    s.place = .Account
+    s.page = .Some(model.Page { place: .Account, own: .Some(model.Own { explicit: "explicit_hide", levels: ["explicit_display", "explicit_hide"] }) })
+    assert [o.0.clone() for o in options_of(s, .Explicit)] == ["Show", "Hide"]
+    assert [o.1 for o in options_of(s, .Explicit)] == [false, true]
+    send(mut s, .Opted { of: .Explicit, at: 0 })
+    let .Some(p) = s.page else { assert false; return }
+    let .Some(own) = p.own else { assert false; return }
+    assert own.explicit == "explicit_display" && sent(mut s) == ["ask"]
+}
+
+test "a heading of the sidebar stays at the top until the next one pushes it out" {
+    let parts: [f32; 3] = [300.0, 100.0, 500.0]
+    assert side_pin(parts, 44.0, 0.0) == (0, 0.0)
+    assert side_pin(parts, 44.0, 256.0) == (0, 0.0)
+    assert side_pin(parts, 44.0, 280.0) == (0, -24.0)
+    assert side_pin(parts, 44.0, 300.0) == (1, 0.0)
+    assert side_pin(parts, 44.0, 850.0) == (2, 0.0)
+}
+
+test "the bar of the sidebar goes only after the last move" {
+    let s = signed()
+    s.height = 512.0
+    send(mut s, .SideBy(60.0))
+    let first = s.side_moves
+    send(mut s, .SideBy(9000.0))
+    assert s.side_scroll == s.side_view().1
+    send(mut s, .SideStill(first))
+    assert s.side_moving
+    send(mut s, .SideStill(s.side_moves))
+    assert !s.side_moving
+}
+
+test "a notice is read once, and leads here, to the web or nowhere" {
+    let s = signed()
+    s.hear(.Notices([
+        model.Notice { id: "1", title: "a", url: "/album/12" }, model.Notice { id: "2", title: "b", url: "https://www.deezer.com/es/offers" }, model.Notice { id: "3", title: "c", url: "https://evil.test/x" }
+    ]))
+    assert s.unread() == 3
+    send(mut s, .NoticeSeen("1"))
+    send(mut s, .NoticeSeen("1"))
+    assert s.unread() == 2 && sent(mut s) == ["ask"]
+    send(mut s, .NoticeOpen("1"))
+    assert s.place == .Album("12") && sent(mut s) == ["look"]
+    send(mut s, .NoticeOpen("2"))
+    assert sent(mut s) == ["ask", "ask"]
+    // Read, and nothing else.
+    send(mut s, .NoticeOpen("3"))
+    assert sent(mut s) == ["ask"] && s.unread() == 0
+}
+
+test "what is taken out of the recommendations goes at once, and its tabs are pages" {
+    let s = signed()
+    let songs: model.Place = .Taste { artists: false, out: false }
+    send(mut s, .Nav(songs.clone()))
+    s.hear(.Here(pretend_page(songs)))
+    let _ = sent(mut s)
+    send(mut s, .Ban { id: "1100", artist: false })
+    let .Some(kept) = s.page else { assert false; return }
+    assert kept.tracks.len() == 29 && s.rows() == 29 + s.heads.len() && sent(mut s) == ["ask"]
+    s.hear(.More { place: songs.clone(), from: 30, tracks: pretend_page(songs).tracks })
+    let .Some(longer) = s.page else { assert false; return }
+    assert longer.tracks.len() == 59
+    // The heading stays while the other list comes.
+    let out: model.Place = .Taste { artists: false, out: true }
+    send(mut s, .Tab(1))
+    assert s.place == out && s.tab == 1 && s.loading && s.page.is_some() && s.rows() == 0 && sent(mut s) == ["look"]
+    s.hear(.Here(pretend_page(out)))
+    assert !s.loading && s.rows() > 30
+    // A stretch of the list left behind is kept for it, and going back asks for nothing.
+    s.hear(.More { place: songs.clone(), from: 59, tracks: [model.Track { id: "new", title: "x", since: 1_900_000_000 }] })
+    send(mut s, .Tab(0))
+    let .Some(back) = s.page else { assert false; return }
+    assert s.place == songs && !s.loading && back.tracks.len() == 60 && back.tracks[0].id == "new" && sent(mut s).is_empty()
+    // What is taken out joins the other list, so that one is read again.
+    send(mut s, .Ban { id: "new", artist: false })
+    let _ = sent(mut s)
+    send(mut s, .Tab(1))
+    assert s.loading && sent(mut s) == ["look"]
+    s.hear(.Failed { place: .Some(out), why: "no network" })
+    assert !s.loading && s.error == "no network" && s.page.is_none()
+    let artists: model.Place = .Taste { artists: true, out: true }
+    send(mut s, .Nav(artists.clone()))
+    s.hear(.Here(pretend_page(artists)))
+    send(mut s, .Ban { id: "0", artist: true })
+    assert s.cards.len() == 1
+}
+
+test "a profile shows one tab at a time" {
+    let s = signed()
+    send(mut s, .Nav(.Profile("")))
+    s.hear(.Here(pretend_page(.Profile(""))))
+    assert s.cards.len() == 3
+    send(mut s, .Tab(1))
+    assert s.cards.len() == 1
+}
+
+test "Flow can be taken out of the sidebar and put back, and folded sections take no room" {
+    let s = signed()
+    let full = s.side_parts(SIDE_HEAD_H)
+    send(mut s, .Unpin(.Flow))
+    assert !s.pinned(.Flow) && s.quick_rows().is_empty() && s.side_parts(SIDE_HEAD_H)[1] < full[1]
+    send(mut s, .Pin(s.quick_cards()[0].clone()))
+    assert s.pinned(.Flow) && s.quick_rows().len() == 1
+    send(mut s, .Shut(1))
+    assert s.side_parts(SIDE_HEAD_H)[1] == SIDE_HEAD_H + SIDE_GAP
+    s.folded = true
+    assert !s.is_shut(1)
+}
+
+/// How far apart two colours are to the eye, as the web's rules measure it.
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let lum = [0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b for c in [a, b]]
+    (std.num.max(lum[0], lum[1]) + 0.05) / (std.num.min(lum[0], lum[1]) + 0.05)
+}
+
+test "words can be read in every colour, dark and light" {
+    for t in TONES {
+        for light in [false, true] {
+            let k = look_of(t, light, .En)
+            assert k.light == (light && !t.only_dark())
+            assert contrast(k.on, k.deep) >= 4.5 && contrast(k.on, k.accent) >= 3.0
+            for back in [k.bg, k.surface] { assert contrast(k.ink, back) >= 7.0 && contrast(k.muted, back) >= 4.5 && contrast(k.ember, back) >= 3.0 }
+        }
+        assert tone_named(t.names().0) == t
+    }
+    // The lines of the lyrics around the sung one, on the lightest tint there is.
+    let back = tint_of(Vec.filled(4 * 40, 255))
+    assert contrast(white(), back) >= 7.0 && contrast(ui.Color { r: back.r + (1.0 - back.r) * UNSUNG, g: back.g + (1.0 - back.g) * UNSUNG, b: back.b + (1.0 - back.b) * UNSUNG, a: 1.0 }, back) >= 3.0
+}
+
+test "the recommended songs go newest first, under how long ago they came" {
+    // Thursday 31/12/2026.
+    let today: i64 = 20818
+    let said = [age_of(look_of(.Lava, false, .En), today - n, today) for n in [0i64, 1, 2, 4, 5, 30, 31, 61, 91, 92, 5000]]
+    assert said == ["Today", "Yesterday", "Last 7 days", "Last 7 days", "December", "December", "November", "October", "October", "More than 3 months ago", "More than 3 months ago"]
+    let s = signed()
+    s.today = today
+    s.zone = 3600
+    let songs: model.Place = .Taste { artists: false, out: false }
+    send(mut s, .Nav(songs.clone()))
+    let days: [i64; 3] = [today - 1, today - 40, today]
+    // Half an hour before midnight in UTC is already the next day here.
+    s.hear(.Here(model.Page { place: songs, total: 3, tracks: [model.Track { id: "${i}", title: "t", since: days[i] * 86400 - 1800 } for i in 0..3] }))
+    let .Some(p) = s.page else { assert false; return }
+    assert [t.id.clone() for t in p.tracks] == ["2", "0", "1"]
+    assert s.rows() == 6 && [s.heading(i) ?? "-" for i in 0..6] == ["Today", "-", "Yesterday", "-", "November", "-"]
+    assert [s.row_at(i) for i in 0..6] == [0, 0, 1, 1, 2, 2]
+}
+
+test "the heart of a card fills, empties, and goes back when Deezer refuses" {
+    let s = signed()
+    let album: model.Place = .Album("900")
+    send(mut s, .Save { place: album.clone(), on: true })
+    assert s.kept.contains(album) && sent(mut s) == ["ask"]
+    send(mut s, .Save { place: album.clone(), on: false })
+    assert !s.kept.contains(album)
+    s.hear(.Saved { place: album.clone(), on: true })
+    assert s.kept.contains(album)
+    // What is in the library already starts full, also when its page is not the one shown.
+    s.hear(.Here(pretend_page(.Artists)))
+    assert !s.my_artists.is_empty() && s.kept.contains(s.my_artists[0].place)
+    // A playlist joins the sidebar, and leaves it.
+    send(mut s, .Save { place: .Playlist("77"), on: true })
+    assert sent(mut s) == ["ask", "ask", "open 0"]
+    s.hear(.Here(pretend_page(.Playlists)))
+    let had = s.mine.len()
+    let first: model.Place = .Playlist(s.mine[0].id.clone())
+    send(mut s, .Save { place: first.clone(), on: false })
+    assert s.mine.len() == had - 1 && !s.kept.contains(first)
+}
+
+test "the heart of the playing song stays as it was left, whatever the player says" {
+    let s = signed()
+    let t = model.Track { id: "5", title: "x" }
+    s.told(.Now(model.Playing { track: .Some(t.clone()) }))
+    send(mut s, .Love { track: "5", on: true })
+    s.told(.Now(model.Playing { track: .Some(t.clone()), at_ms: 1000 }))
+    s.told(.Queue { tracks: [t], at: 0 })
+    let .Some(now) = s.playing.track else { assert false; return }
+    assert now.loved && s.queue[0].loved
+    s.hear(.Loved { track: "5", on: false })
+    assert !s.queue[0].loved
+}
+
+priv fn own(s: State) -> model.Own { if s.page is .Some(p) { p.own.clone() ?? model.Own {} } else { model.Own {} } }
+
+test "who the person is waits to be saved, and the rest of the account changes at once" {
+    let s = signed()
+    send(mut s, .Nav(.Account))
+    s.hear(.Here(pretend_page(.Account)))
+    let _ = sent(mut s)
+    assert s.own_unsaved().is_none()
+    send(mut s, .OwnBorn("31/02/1990"))
+    send(mut s, .OwnName("Eva"))
+    assert s.own_unsaved().is_none()
+    send(mut s, .OwnSave)
+    assert sent(mut s).is_empty()
+    send(mut s, .OwnBorn("03/05/1990"))
+    assert s.own_unsaved() == .Some(.Who { name: "Eva", born: "", sex: "", lang: "" })
+
+    send(mut s, .Set(.Hidden(true)))
+    send(mut s, .Set(.Hidden(true)))
+    assert own(s).hidden && sent(mut s) == ["ask"]
+    // Refused: it goes back, and what was being written stays.
+    s.hear(.Here(pretend_page(.Account)))
+    assert !own(s).hidden && s.draft.name == "Eva"
+
+    send(mut s, .Over(.Pick { country: true }))
+    send(mut s, .Picked("PT"))
+    assert own(s).country == "PT" && s.over is .Nothing && sent(mut s) == ["ask"]
+    send(mut s, .Over(.Pick { country: false }))
+    send(mut s, .Picked("fr"))
+    assert s.draft.lang == "fr" && sent(mut s).is_empty()
+
+    send(mut s, .OwnSave)
+    let saved = pretend_page(.Account)
+    saved.own = .Some(model.Own { name: "Eva", lang: "fr", ..own(s) })
+    s.hear(.Here(saved))
+    let .Some(a) = s.account else { assert false; return }
+    assert a.name == "Eva" && s.own_unsaved().is_none()
+}
+priv fn plain_songs(from: u64, n: u64) -> Vec<model.Track> { [model.Track { id: "${i}", title: "tema ${i}" } for i in from..from + n] }
+
+/// A page of which only 100 songs have come.
+priv fn partial(place: model.Place) -> State {
+    let s = signed()
+    send(mut s, .Nav(place.clone()))
+    s.hear(.Here(model.Page { place: place.clone(), tracks: plain_songs(0, 100), total: 300, mine: true }))
+    let _ = std.mem.replace(mut s.out, [])
+    s
+}
+
+test "a filter asks for the whole list, however many rows match" {
+    let s = partial(.Loved)
+    send(mut s, .Filter("tema"))
+    assert sent(mut s) == ["open 100"]
+    send(mut s, .Filter("tema 1"))
+    assert sent(mut s) == []
+    s.hear(.More { place: .Loved, from: 100, tracks: plain_songs(100, 100) })
+    assert sent(mut s) == ["open 200"]
+    // An empty stretch is the end, whatever the total said.
+    s.hear(.More { place: .Loved, from: 200, tracks: [] })
+    send(mut s, .Filter("tema"))
+    assert sent(mut s) == [] && !s.fetching_more
+}
+
+test "a filter stops asking after a failure, when cleared and when the page is left" {
+    let s = partial(.Loved)
+    send(mut s, .Filter("zzz"))
+    assert sent(mut s) == ["open 100"] && s.fetching_more
+    s.hear(.Failed { place: .Some(.Loved), why: "no network" })
+    assert sent(mut s) == [] && !s.fetching_more
+    send(mut s, .Filter("tema"))
+    assert sent(mut s) == ["open 100"]
+    send(mut s, .Filter(""))
+    s.hear(.More { place: .Loved, from: 100, tracks: plain_songs(100, 100) })
+    assert sent(mut s) == []
+    send(mut s, .Filter("tema"))
+    send(mut s, .Nav(.Home))
+    let _ = sent(mut s)
+    s.hear(.More { place: .Loved, from: 200, tracks: plain_songs(200, 100) })
+    assert sent(mut s) == []
+}
+
+test "a filter goes on after a stretch that no longer fits, and after the page comes again" {
+    let s = partial(.Playlist("0"))
+    send(mut s, .Filter("tema"))
+    send(mut s, .RemoveFrom { playlist: "0", track: "5" })
+    let _ = sent(mut s)
+    s.hear(.More { place: .Playlist("0"), from: 100, tracks: plain_songs(100, 100) })
+    assert sent(mut s) == ["open 99"]
+    let again = partial(.Playlist("0"))
+    send(mut again, .Filter("tema"))
+    let _ = sent(mut again)
+    again.fetching_more = false
+    again.hear(.Here(model.Page { place: .Playlist("0"), tracks: plain_songs(0, 100), total: 300, mine: true }))
+    assert sent(mut again) == ["open 100"]
+}
+
+/// What the player is told when an account of this plan signs in.
+priv fn asked_quality(mut s: State, best: model.Quality) -> Option<model.Quality> {
+    let _ = std.mem.replace(mut s.out, [])
+    s.hear(.SignedIn(model.Account { id: "1", name: "a", best }))
+    for o in s.out { if o is .Deck(.Quality(q)) { return .Some(q) } }
+    .None
+}
+
+test "a lower plan caps what the player asks for, and not what was chosen" {
+    let s = State {}
+    assert asked_quality(mut s, .Mp3_128) == .Some(.Mp3_128) && s.quality == .Flac
+    assert asked_quality(mut s, .Flac) == .Some(.Flac)
+    s.quality = .Mp3_128
+    assert asked_quality(mut s, .Flac) == .Some(.Mp3_128) && s.quality == .Mp3_128
+}
+
+/// The sign-in screen after a start without network.
+priv fn offline() -> State {
+    let s = State {}
+    s.signing = true
+    s.hear(.Offline("no network"))
+    s
+}
+
+test "without network the sign-in can be tried again, and every other way in still works" {
+    let s = offline()
+    assert s.again && !s.signing && s.why == "no network" && s.screen == .SignIn
+    send(mut s, .SignInAgain)
+    assert !s.again && s.signing && s.why == "" && sent(mut s) == ["again"]
+    s.hear(.SignedIn(pretend_account()))
+    assert s.screen == .Main && !s.again
+
+    let guest = offline()
+    send(mut guest, .Guest)
+    assert guest.screen == .Main && sent(mut guest) == ["look"]
+    // The kept session can still be tried from the way back in.
+    send(mut guest, .ShowSignIn)
+    assert guest.again
+
+    let pasted = offline()
+    send(mut pasted, .ArlTyped("secreto"))
+    send(mut pasted, .ArlSubmit)
+    assert !pasted.again && sent(mut pasted) == ["sign-in", "deck-in"]
+
+    let browser = offline()
+    send(mut browser, .BeginSignIn)
+    assert browser.waiting && sent(mut browser) == ["begin"]
+    // What the browser brought back could not be checked either: no longer waiting for it.
+    browser.hear(.Offline("no network"))
+    assert browser.again && !browser.waiting
+}
+
+priv fn with_queue() -> State {
+    let s = State {}
+    s.restore = .Some(SavedQueue { tracks: plain_songs(0, 3), at: 1, total: 3, got: 3 })
+    s
+}
+
+/// What the player hears, in order: the rest of what goes out is left aside.
+priv fn to_player(mut s: State) -> Vec<str> {
+    let heard: Vec<str> = []
+    for o in std.mem.replace(mut s.out, []) {
+        if o is .Deck(d) { heard.push(match d { .Expired => "expired", .SignedOut => "signed out", .Restore { .. } => "restore", _ => "other" }) }
+    }
+    heard
+}
+
+test "a session that runs out keeps the queue, and signing out does not" {
+    let s = with_queue()
+    // A pasted arl that Deezer refuses comes the same way.
+    send(mut s, .ArlTyped("malo"))
+    send(mut s, .ArlSubmit)
+    let _ = std.mem.replace(mut s.out, [])
+    s.hear(.SignedOut { why: "expired" })
+    assert s.restore.is_some() && s.screen == .SignIn && s.why == "expired" && to_player(mut s) == ["expired"]
+    s.hear(.SignedIn(pretend_account()))
+    assert to_player(mut s).contains("restore")
+
+    let left = with_queue()
+    left.hear(.SignedOut { why: "" })
+    assert left.restore.is_none() && to_player(mut left) == ["signed out"]
+}
+
+test "a cover that could not be had is asked for again on the next page, one on its way is not" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    let wanted = s.wanted()
+    for w in wanted { s.images.insert(cover_key(w.url, w.size), ui.ImageId.none()) }
+    let lost = cover_key(wanted[0].url, wanted[0].size)
+    s.missed.push(lost.clone())
+    send(mut s, .Nav(.Home))
+    send(mut s, .Back)
+    s.hear(.Here(pretend_page(.Loved)))
+    assert [cover_key(w.url, w.size) for w in s.wanted()] == [lost] && s.missed.is_empty()
+}
+
+test "a picture that could not be had is asked for again on another page, not on every frame" {
+    let s = State {}
+    s.screen = .Main
+    s.playing.track = .Some(model.Track { id: "1", title: "Song", cover: "https://e-cdns-images.dzcdn.net/images/cover/ab/250x250.jpg" })
+    let asked = s.wanted()
+    assert asked.len() == 1
+    let w = asked[0].clone()
+    s.images.insert(cover_key(w.url, w.size), ui.ImageId.none())
+    assert s.miss(Painted { url: w.url.clone(), size: w.size, rgba: [], w: w.size, h: w.size })
+    assert s.wanted().is_empty()
+    on(mut s, .Nav(.Loved), mut ui.Cmds.new())
+    assert s.wanted().len() == 1
+}
+
+test "Back finds a list as it was left, however far down" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    send(mut s, .ScrollTo(1.0))
+    s.hear(.More { place: .Loved, from: 2000, tracks: pretend_page(.Loved).tracks })
+    send(mut s, .ScrollTo(1.0))
+    let far = s.scroll
+    send(mut s, .Nav(.Album("1")))
+    assert s.scroll == 0.0
+    send(mut s, .Back)
+    let _ = sent(mut s)
+    s.hear(.Here(pretend_page(.Loved)))
+    assert s.scroll == far && s.max_scroll() < far && sent(mut s) == ["open 2000"]
+    s.hear(.More { place: .Loved, from: 2000, tracks: pretend_page(.Loved).tracks })
+    assert s.scroll == far && s.max_scroll() >= far
+}
+
+test "Back keeps the filter and the tab, and a new page starts without them" {
+    let s = signed()
+    send(mut s, .Nav(.Playlists))
+    s.hear(.Here(pretend_page(.Playlists)))
+    send(mut s, .Filter("night"))
+    let left = s.cards.len()
+    send(mut s, .Nav(.Artist("2")))
+    assert s.filter == ""
+    s.hear(.Here(pretend_page(.Artist("2"))))
+    send(mut s, .Tab(1))
+    send(mut s, .Nav(.Album("1")))
+    assert s.tab == 0
+    send(mut s, .Back)
+    assert s.place == .Artist("2") && s.tab == 1
+    send(mut s, .Back)
+    s.hear(.Here(pretend_page(.Playlists)))
+    assert s.filter == "night" && s.cards.len() == left && left < pretend_page(.Playlists).shelves[0].playlists.len()
+}
+
+test "a low window shows songs under the cover, and a high one keeps it whole" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    s.hear(.Here(pretend_page(.Loved)))
+    assert s.head_h() == HEAD_H
+    s.height = 620.0
+    assert s.list_view().0 - s.head_h() >= TRACK_H * 2.0
+}
+
+test "a column sorts up, then down, then not at all, and what plays follows the screen" {
+    let s = signed()
+    send(mut s, .Nav(.Loved))
+    let tracks = plain_songs(0, 4)
+    let titles = ["beta", "Óscar", "Alfa", "zeta"]
+    for i in 0..4 { tracks[i].title = titles[i].clone(); tracks[i].ms = 5000 - i * 1000 }
+    s.hear(.Here(model.Page { place: .Loved, tracks, total: 4 }))
+    let _ = sent(mut s)
+    send(mut s, .Sort(.Song))
+    assert s.order() == [2, 0, 1, 3] && s.row_at(0) == 2
+    send(mut s, .PlayPage)
+    let first = ""
+    for o in s.out { if o is .Deck(.Play { tracks, at, .. }) { first = tracks[at].title.clone() } }
+    assert first == "Alfa"
+    send(mut s, .Sort(.Song))
+    assert s.order() == [3, 1, 0, 2]
+    send(mut s, .Sort(.Length))
+    assert s.order() == [3, 2, 1, 0]
+    // Back finds it as it was left.
+    send(mut s, .Nav(.Albums))
+    assert s.sort.is_none()
+    send(mut s, .Back)
+    assert s.sort == .Some((By.Length, false))
+    send(mut s, .Sort(.Length))
+    send(mut s, .Sort(.Length))
+    assert s.sort.is_none()
+}
+
+/// How many songs go into each playlist or into the queue.
+priv fn additions(mut s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in std.mem.replace(mut s.out, []) {
+        if o is .Deck(.AddAll { tracks, next }) { out.push("queue ${tracks.len()} $next") }
+        if o is .Ask(.AddTo { playlist, tracks }) { out.push("$playlist ${tracks.len()}") }
+        if o is .Ask(.NewPlaylist { title, tracks, .. }) { out.push("new $title ${tracks.len()}") }
+    }
+    out
+}
+
+test "a whole list is added once all of it has come, and not if it is left before" {
+    let s = partial(.Loved)
+    send(mut s, .Add { what: .Page, to: .Last })
+    assert s.gather.is_some() && additions(mut s) == []
+    s.hear(.More { place: .Loved, from: 100, tracks: plain_songs(100, 100) })
+    assert additions(mut s) == []
+    s.hear(.More { place: .Loved, from: 200, tracks: plain_songs(200, 100) })
+    assert s.gather.is_none() && additions(mut s) == ["queue 300 false"]
+    send(mut s, .Add { what: .Page, to: .List("9") })
+    assert additions(mut s) == ["9 300"]
+    let left = partial(.Loved)
+    send(mut left, .Add { what: .Page, to: .Next })
+    send(mut left, .Nav(.Home))
+    assert left.gather.is_none() && additions(mut left) == []
+}
+
+test "a new playlist starts with the song or the queue it was asked from, without episodes" {
+    let s = signed()
+    let tracks = plain_songs(0, 3)
+    tracks[1].stream = "https://example.com/e.mp3"
+    s.told(.Queue { tracks: tracks.clone(), at: 0 })
+    send(mut s, .ListOf(.Queue))
+    send(mut s, .ListName("Party"))
+    send(mut s, .MakeList)
+    assert additions(mut s) == ["new Party 2"]
+    send(mut s, .ListOf(.Song(tracks[0].clone())))
+    send(mut s, .Over(.Nothing))
+    send(mut s, .Over(.NewList))
+    send(mut s, .ListName("Empty"))
+    send(mut s, .MakeList)
+    assert additions(mut s) == ["new Empty 0"]
+}
+
+test "a row of the queue lands where it is dropped, and nowhere when it is let be" {
+    let s = signed()
+    s.told(.Queue { tracks: plain_songs(0, 10), at: 0 })
+    send(mut s, .Show(.Queue))
+    s.queue_scroll = 0.0
+    let _ = sent(mut s)
+    send(mut s, .Drag { row: 1, y: QUEUE_TOP + TRACK_H * 4.5 })
+    assert s.drag == .Some(Drag { row: 1, to: 4 })
+    send(mut s, .Drop)
+    let moved = false
+    for o in s.out { if o is .Deck(.Move { row, to }) { moved = row == 1 && to == 4 } }
+    assert moved && s.drag.is_none()
+    let _ = sent(mut s)
+    send(mut s, .Drag { row: 1, y: 100000.0 })
+    assert s.drag == .Some(Drag { row: 1, to: 9 })
+    send(mut s, .DragOff)
+    send(mut s, .Drop)
+    assert sent(mut s) == []
+}
+
+test "mute comes back to the volume it had" {
+    let s = signed()
+    s.playing.volume = 0.3
+    send(mut s, .Mute)
+    assert s.playing.volume == 0.0
+    send(mut s, .Tray(.Mute))
+    assert s.playing.volume > 0.29 && s.playing.volume < 0.31
+}

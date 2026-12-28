@@ -1,0 +1,135 @@
+/// The Linux desktop.
+namespace desk
+
+/// A bell that any thread rings and the window's loop listens to with `Shell.fd`.
+pub shareable extern service Bell {
+    pub fn new() -> i32 = "bd_wake_new"
+    pub fn ring(fd: i32) = "bd_wake_ring"
+    pub fn clear(fd: i32) = "bd_wake_clear"
+    /// A bell that the system rings when it wants the program to end, as when the person logs out. To call once.
+    pub fn leave() -> i32 = "bd_leave_new"
+    /// Whether it has rung.
+    pub fn leaving(fd: i32) -> bool = "bd_leave_asked"
+}
+
+/// The browser and the single instance.
+pub shareable extern service System {
+    /// Uses less memory. To call once, before there are other threads and before the window opens.
+    pub fn lean() = "bd_lean"
+    priv fn spawn(program: [u8], arg: [u8]) -> i32 = "bd_spawn"
+    priv fn open(path: [u8], message: [u8], mut lock: i32) -> i32 = "bd_single_open"
+    priv fn next(listener: i32, mut out: [u8]) -> i64 = "bd_single_next"
+    priv fn close(listener: i32, lock: i32, path: [u8]) = "bd_single_close"
+}
+
+@derive(Show)
+pub struct Failed { pub why: str }
+
+/// Opens an https address in the web browser. Nothing else, so that no other app can be asked for.
+pub fn browse(url: str) needs { System } fails { Failed } { browse_with("xdg-open", url)? }
+
+priv fn browse_with(program: str, url: str) needs { System } fails { Failed } {
+    let bytes = std.bytes.of_str(url)
+    if !url.starts_with("https://") || url.len() == 8 { fail Failed { why: "only https addresses can be opened" } }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) == 127 { fail Failed { why: "the address is not valid" } }
+    }
+    if System.spawn(std.bytes.of_str(program), bytes) != 0 { fail Failed { why: "could not open the browser" } }
+}
+
+/// The one instance that runs. It hears the others on a socket in `$XDG_RUNTIME_DIR`.
+pub linear struct Single { priv listener: i32, priv lock: i32, priv path: str }
+
+/// `.None` when another instance runs already: it has been given `arg`, and this one should exit.
+pub fn Single.open(arg: str) -> Option<Single> needs { System, std.sys.Env } fails { Failed } {
+    let .Some(dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { fail Failed { why: "XDG_RUNTIME_DIR is missing" } }
+    single_at("$dir/bleedzer.sock", arg)?
+}
+
+priv fn single_at(path: str, arg: str) -> Option<Single> needs { System } fails { Failed } {
+    let lock: i32 = -1
+    let listener = System.open(std.bytes.of_str(path), std.bytes.of_str(arg), mut lock)
+    if listener == -2 { return .None }
+    if listener < 0 { fail Failed { why: "could not open the single instance" } }
+    .Some(Single { listener, lock, path: path.clone() })
+}
+
+/// Readable when another instance has something to say.
+pub fn Single.fd(s: Single) -> i32 { s.listener }
+
+/// The next argument handed over; "" for a plain second start. It may carry the `arl`: never log it.
+pub fn Single.next(s: Single) -> Option<str> needs { System } {
+    let buffer = Vec.filled(4097, 0u8)
+    let n = System.next(s.listener, mut buffer.items.slice_mut(0, 4097))
+    if n < 0 { return .None }
+    (try std.text.from_utf8_slice(buffer[0..n.to_u64()])).ok()
+}
+
+pub fn Single.close(move s: Single) needs { System } {
+    let Single { listener, lock, path } = s
+    System.close(listener, lock, std.bytes.of_str(path))
+}
+
+/// The `arl` in the person's keyring, through `secret-tool`.
+@derive(Copy)
+pub struct Keyring {}
+
+priv const APP: str = "bleedzer"
+
+/// `.None` when there is none, or the keyring is missing or stays locked.
+pub fn Keyring.load() -> Option<str> needs { std.sys.Process } { lookup(["secret-tool"], APP) }
+
+/// The secret goes through stdin, never in the arguments.
+pub fn Keyring.save(secret: str) needs { std.sys.Process } fails { Failed } { store(["secret-tool"], APP, secret)? }
+
+pub fn Keyring.forget() needs { std.sys.Process } fails { Failed } { clear(["secret-tool"], APP)? }
+
+/// `tool` is the program and what comes before the verb; tests put a stand-in there.
+priv fn secret_command(tool: [str], verb: [str], app: str) -> std.sys.Command {
+    let cmd = std.sys.command(tool[0])
+    for i in 1..tool.len() { std.sys.arg(mut cmd, tool[i]) }
+    for i in 0..verb.len() { std.sys.arg(mut cmd, verb[i]) }
+    for a in ["application", app.clone(), "kind", "arl"] { std.sys.arg(mut cmd, a) }
+    // Long enough to type the password that unlocks the keyring.
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    cmd
+}
+
+priv fn lookup(tool: [str], app: str) -> Option<str> needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run(secret_command(tool, ["lookup"], app))?
+        let secret = out.stdout.trim()
+        if secret.is_empty() { .None } else { .Some(secret.clone()) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+}
+
+priv fn store(tool: [str], app: str, secret: str) needs { std.sys.Process } fails { Failed } {
+    let failed = "could not save to the keyring"
+    try {
+        let child = std.sys.spawn_stdin(secret_command(tool, ["store", "--label=Bleedzer"], app))?
+        let sent = try child.write_all(std.bytes.of_str(secret))
+        let out = child.close()?
+        let saved = match out.status {
+            .Code { code } => code == 0 && sent.is_ok(),
+            _ => false,
+        }
+        if !saved { fail Failed { why: failed.clone() } }
+    } catch {
+        std.sys.IoError { .. } => fail Failed { why: failed.clone() },
+        Failed { why } => fail Failed { why },
+    }
+}
+
+priv fn clear(tool: [str], app: str) needs { std.sys.Process } fails { Failed } {
+    let cleared = try { std.sys.Process.run(secret_command(tool, ["clear"], app))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    // secret-tool also exits with an error when there was nothing to clear.
+    if !cleared && lookup(tool, app).is_some() { fail Failed { why: "could not delete from the keyring" } }
+}

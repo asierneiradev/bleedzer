@@ -1,0 +1,58 @@
+namespace net
+
+priv fn refused(req: Request) -> bool {
+    try { check(req)?; false } catch { Failed { .. } => true }
+}
+
+test "only clean https requests are accepted" {
+    assert !refused(Request { url: "https://example.com/a?b=c", headers: [("Cookie", "a=b")] })
+    assert refused(Request { url: "http://example.com" })
+    assert refused(Request { url: "file:///etc/passwd" })
+    assert refused(Request { url: "https://example.com/\r\nX: y" })
+    assert refused(Request { url: "https://a.com", headers: [("A", "b\r\nX: y")] })
+    assert refused(Request { url: "https://a.com", headers: [("A: b\nX", "y")] })
+    assert refused(Request { url: "https://a.com", headers: [("A", "b\0")] })
+    assert refused(Request { method: "GET /x\n", url: "https://a.com" })
+}
+
+test "cookies are read out of Set-Cookie values" {
+    let got = cookie_pairs(" sid=abc123; path=/; secure\r\n x=1=2\r\nbroken\r\n")
+    assert got.len() == 2
+    assert got[0].0 == "sid" && got[0].1 == "abc123"
+    assert got[1].0 == "x" && got[1].1 == "1=2"
+}
+
+priv fn drain(mut s: Stream, mut out: std.bytes.Bytes) -> u64 needs { Http } fails { Failed } {
+    let reads: u64 = 0
+    while Http.read(mut s, mut out)? { reads += 1 }
+    reads
+}
+
+priv fn play() -> bool needs { Http } fails { Failed } {
+    let out = std.bytes.Bytes.new()
+    let s = Http.open(Request { url: "https://a.com" })?
+    let size = s.size ?? 0
+    let reads = try drain(mut s, mut out)
+    Http.close(move s)
+    let got = reads?
+    size == 5 && got == 3 && out.len() == 5 && out.byte(4) == 5
+}
+
+test "the fake answers in order and streams in small steps" {
+    let replies = std.sync.Channel.new<Response>(0)
+    let seen = std.sync.Channel.new<Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    let _ = replies.try_send(Response { status: 200, body: [1, 2, 3, 4, 5] })
+    provide { Http.Fake(replies, seen, 2) } {
+        assert (try play()) is .Ok(true)
+        assert (try Http.send(Request { url: "https://a.com" })).is_err()
+    }
+    assert seen.len() == 2
+}
+
+test "the live layer refuses a port nobody listens on, without the network" {
+    provide { Curl, Http.Live } {
+        assert (try Http.send(Request { url: "https://127.0.0.1:1/" })).is_err()
+    }
+}

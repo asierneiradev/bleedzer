@@ -1,0 +1,13 @@
+/// The Linux desktop: media keys, notifications, the keyring, deezer:// links.
+Package {
+    name: "desk"
+    ffi: Ffi {
+        symbols: ["bd_*"]
+        linux: Link {
+            c_sources: ["desk.c", "media.c", "tray.c"]
+            c_flags: ["-std=c17", "-D_GNU_SOURCE", "-O2", "-Wall", "-Wextra"]
+            libs: ["systemd"]
+        }
+    }
+    deps: [Dep { name: "model" }]
+}

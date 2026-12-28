@@ -1,0 +1,164 @@
+/// The session: cookies, the call token, and every call to the gateway.
+namespace deezer
+
+const PUBLIC: str = "https://api.deezer.com"
+
+/// `why` is for the person, in English, and never holds a secret; `with` goes in its hole.
+@derive(Show)
+pub struct Failed {
+    pub why: str
+    pub with: str = ""
+    /// The `arl` no longer opens a session.
+    pub signed_out: bool = false
+    /// The gateway's error name, or "".
+    pub code: str = ""
+    /// Deezer was not reached, or could not answer: the same call may work later.
+    pub network: bool = false
+}
+
+/// What to tell the person.
+pub fn Failed.said(f: Failed, lang: model.Lang) -> str { lang.fill(f.why, [f.with.clone()]) }
+
+/// Holds secrets: it has no Show on purpose.
+pub struct Session {
+    priv arl: str
+    /// What it asks Deezer to write in, and writes in itself.
+    pub lang: model.Lang = .En
+    priv sid: str = ""
+    priv token: str = ""
+    priv license: str = ""
+    priv user: str = "0"
+    priv loved_list: str = ""
+    priv name: str = ""
+    priv picture: str = ""
+    priv plan: str = ""
+    /// Where the person is, for what Deezer only has in some countries; Deezer's own until it says.
+    priv country: str = "FR"
+    /// What the account is set to, as far as the session says.
+    priv own: model.Own = model.Own {}
+    priv best: model.Quality = .Mp3_128
+    /// Ids of the loved tracks, asked for once.
+    priv loved: std.Set<str> = []
+    priv hearts_known: bool = false
+    /// Where the list of recommendations on screen goes on; "" at its end.
+    priv taste_next: Vec<str> = ["", ""]
+    /// The secret for track keys from Deezer's web script; "" until known.
+    priv secret: str = ""
+    priv secret_tried: bool = false
+}
+
+/// Does not touch the network. An empty `arl` browses the catalogue without an account.
+pub fn Session.open(arl: str) -> Session { Session { arl: arl.trim() } }
+
+priv fn signed_out() -> Failed { Failed { why: "Your session has expired. Sign in again.", signed_out: true } }
+
+priv fn exchange(req: net.Request) -> net.Response needs { net.Http } fails { Failed } {
+    try { net.Http.send(req)? } catch { net.Failed { why } => fail Failed { why: "Can't reach Deezer: {}", with: why, network: true } }
+}
+
+priv fn json(body: [u8]) -> std.json.Value fails { Failed } {
+    try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => fail Failed { why: "Deezer sent back something unreadable" } }
+}
+
+priv fn answer(res: net.Response) -> std.json.Value fails { Failed } {
+    if res.status != 200 { fail Failed { why: "Deezer replied with code {}", with: "${res.status}", network: res.status >= 500 } }
+    json(res.body)?
+}
+
+priv fn fetch(url: str) -> std.json.Value needs { net.Http } fails { Failed } {
+    answer(exchange(net.Request { url: url.clone() })?)?
+}
+
+/// One POST to the gateway: its `results`, and the `sid` it set or "".
+priv fn Session.post(s: Session, method: str, body: str, extra: str = "") -> (std.json.Value, str) needs { net.Http } fails { Failed } {
+    let token = ""
+    std.enc.push_percent(mut token, s.token, .Query)
+    let cookie = ""
+    if s.arl != "" { cookie.push("arl=${s.arl}; ") }
+    if s.sid != "" { cookie.push("sid=${s.sid}") }
+    let res = exchange(net.Request {
+        method: "POST"
+        url: "$GATEWAY?method=$method&input=3&api_version=1.0&api_token=$token$extra"
+        headers: [("Content-Type", "application/json"), ("Cookie", cookie)]
+        body: std.text.into_bytes(body.clone()).into_vec()
+    })?
+    let root = answer(res)?
+    if root.get_view("error") is .Some(e) {
+        // `[]` when all is well, an object when not.
+        if e.is_object() && e.len() > 0 {
+            let code = first_key(e)
+            if code == "NEED_USER_AUTH_REQUIRED" { fail Failed { why: "Sign in to do this", code } }
+            fail Failed { why: "Deezer rejected the request: {}", with: "$method, $code", code }
+        }
+    }
+    let sid = ""
+    for c in res.cookies {
+        if c.0 == "sid" { sid = c.1.clone() }
+    }
+    let results: std.json.Value = if root.get_view("results") is .Some(r) { r.to_owned() } else { .Null }
+    (results, sid)
+}
+
+priv fn first_key(e: std.json.Value) -> str {
+    match e {
+        .Object { keys, .. } => if keys.len() > 0 { keys.get(0).clone() } else { "" }
+        _ => ""
+    }
+}
+
+/// getUserData: a new `sid` and token, and who the person is.
+fn Session.refresh(mut s: Session) needs { net.Http } fails { Failed } {
+    // The arl goes into a cookie: anything but letters and digits could add another.
+    if s.arl != "" && !plain(s.arl) { fail Failed { why: "That arl isn't valid", signed_out: true } }
+    s.sid = ""
+    s.token = ""
+    let got = s.post("deezer.getUserData", "{}")?
+    let results = got.0.clone()
+    s.sid = got.1.clone()
+    s.token = text(results, "checkForm")
+    s.plan = text(results, "OFFER_NAME")
+    if text(results, "COUNTRY") != "" { s.country = text(results, "COUNTRY") }
+    s.own = own_of(results)
+    if s.token == "" { fail Failed { why: "Deezer didn't open the session" } }
+    s.user = "0"
+    s.license = ""
+    if results.get_view("USER") is .Some(u) {
+        s.user = text(u, "USER_ID")
+        s.loved_list = text(u, "LOVEDTRACKS_ID")
+        s.name = text(u, "BLOG_NAME")
+        if s.name == "" { s.name = text(u, "FIRSTNAME") }
+        s.picture = image("user", text(u, "USER_PICTURE"))
+        if u.get_view("OPTIONS") is .Some(o) {
+            s.license = text(o, "license_token")
+            s.best = if flag(o, "web_lossless") || flag(o, "lossless") { .Flac } else if flag(o, "web_hq") || flag(o, "hq") { .Mp3_320 } else { .Mp3_128 }
+        }
+    }
+    if s.arl != "" && (s.user == "0" || s.user == "") { fail signed_out() }
+}
+
+fn Session.ready(mut s: Session) needs { net.Http } fails { Failed } {
+    if s.token == "" { s.refresh()? }
+}
+
+/// A gateway call; a stale token or `sid` is renewed once.
+fn Session.call(mut s: Session, method: str, body: str, extra: str = "") -> std.json.Value needs { net.Http } fails { Failed } {
+    s.ready()?
+    let got = try {
+        s.post(method, body, extra)?
+    } catch {
+        Failed { why, with, signed_out: out, code, network } => {
+            if code != "VALID_TOKEN_REQUIRED" && (code != "NEED_USER_AUTH_REQUIRED" || s.arl == "") { fail Failed { why, with, signed_out: out, code, network } }
+            s.refresh()?
+            s.post(method, body, extra)?
+        }
+    }
+    if got.1 != "" { s.sid = got.1.clone() }
+    got.0.clone()
+}
+
+/// Who is signed in. Fails with `signed_out` when the `arl` opens nothing.
+pub fn Session.account(mut s: Session) -> model.Account needs { net.Http } fails { Failed } {
+    if s.arl == "" { fail signed_out() }
+    s.ready()?
+    model.Account { id: s.user.clone(), name: s.name.clone(), picture: s.picture.clone(), plan: s.plan.clone(), best: s.best }
+}

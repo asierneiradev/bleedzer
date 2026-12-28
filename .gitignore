@@ -1,0 +1,12 @@
+# Blood
+.blood/
+*.o
+
+# Builds
+/out/
+/bleedzer
+
+# Personal data the app writes, in case it ends up here
+settings.json
+queue.json
+episodes.json

@@ -1,0 +1,568 @@
+/// What each place shows, lyrics, and the changes to the library.
+namespace deezer
+
+const PAGE: u64 = 100
+
+priv fn quoted(s: str) -> str { std.json.encode(s.clone()) }
+
+fn Session.mine(s: Session) fails { Failed } {
+    if s.arl == "" { fail Failed { why: "Sign in to see your library" } }
+}
+
+/// The ids behind the hearts. Missing them only leaves the hearts empty.
+priv fn Session.hearts(mut s: Session) needs { net.Http } {
+    if s.arl == "" || s.hearts_known { return }
+    let got = try s.call("song.getFavoriteIds", r#"{"start":0,"nb":10000}"#)
+    if got is .Ok(r) {
+        for id in all(r, "data", { d => text(d, "SNG_ID") }) {
+            let _ = s.loved.insert(id.clone())
+        }
+        s.hearts_known = true
+    }
+}
+
+priv fn Session.mark(mut s: Session, mut tracks: Vec<model.Track>) {
+    for t in mut tracks { t.loved = s.loved.contains(t.id) }
+}
+
+/// 16615 seconds as 04:36:55.
+priv fn clock_of(secs: u64) -> str {
+    if secs == 0 { return "" }
+    std.text.join([if n < 10 { "0$n" } else { "$n" } for n in [secs / 3600, secs / 60 % 60, secs % 60]], ":")
+}
+
+/// What the web player says it can draw; Deezer leaves the rest out.
+const SUPPORT: str = r#"{"horizontal-grid":["album","artist","channel","flow","livestream","playlist","show","smarttracklist","track"],"grid":["album","artist","channel","flow","livestream","playlist","show","smarttracklist"],"long-card-horizontal-grid":["album","artist","channel","livestream","playlist","show","smarttracklist"],"filterable-grid":["flow"],"small-horizontal-grid":["album","artist","channel","flow","livestream","playlist","show","smarttracklist","track"],"horizontal-list":["track","song"],"slideshow":["album","artist","channel","livestream","playlist","show","smarttracklist"]}"#
+
+/// One of Deezer's own pages, by its path.
+priv fn Session.sections(mut s: Session, path: str) -> std.json.Value needs { net.Http } fails { Failed } {
+    let ask = "{\"PAGE\":${quoted(path)},\"VERSION\":\"2.5\",\"SUPPORT\":$SUPPORT,\"LANG\":${quoted(s.lang.names().0)},\"OPTIONS\":[]}"
+    let extra = "&gateway_input="
+    std.enc.push_percent(mut extra, ask, .Query)
+    s.call("page.get", "{}", extra)?
+}
+
+priv fn shelves_of(r: std.json.Value, lang: model.Lang) -> Vec<model.Shelf> { [sh.clone() for sh in all(r, "sections", { d => section(d, lang) }) if sh.cards.len() > 0 || sh.tracks.len() > 0] }
+
+priv fn Session.own_page(mut s: Session, path: str) -> Vec<model.Shelf> needs { net.Http } fails { Failed } { shelves_of(s.sections(path)?, s.lang) }
+
+priv fn Session.tracklist(mut s: Session, id: str, from: u64, mut page: model.Page) needs { net.Http } fails { Failed } {
+    let r = s.call("deezer.pagePlaylist", "{\"playlist_id\":${quoted(id)},\"lang\":${quoted(s.lang.names().0)},\"start\":$from,\"nb\":$PAGE,\"header\":true,\"tags\":false,\"tab\":0}")?
+    if r.get_view("DATA") is .Some(d) {
+        let p = playlist(d, s.user)
+        page.title = p.title.clone()
+        page.subtitle = p.owner.clone()
+        page.cover = p.cover.clone()
+        page.saved = flag(d, "IS_FAVORITE")
+        page.mine = p.mine && id != s.loved_list
+        page.about = text(d, "DESCRIPTION")
+        page.kind = num(d, "STATUS")
+        let changed = day_of(d, "DATE_MOD")
+        page.note = std.text.join([x.clone() for x in [clock_of(num(d, "DURATION")), if changed == "" { "" } else { s.lang.fill("Updated: {}", [changed]) }] if x != ""], " • ")
+    }
+    page.tracks = all(r, "SONGS.data", { d => track(d) })
+    if r.get_view("SONGS") is .Some(songs) { page.total = num(songs, "total") }
+}
+
+/// All of a `tab` of the person's profile ("albums", "artists", "playlists" or "shows"), told apart by `key`.
+priv fn Session.tab<T>(mut s: Session, tab: str, key: str, make: std.json.Value -> T) -> Vec<T> needs { net.Http } fails { Failed } {
+    s.mine()?
+    s.ready()?
+    let out: Vec<T> = []
+    let seen: std.Set<str> = []
+    // Deezer may not honour `start`, or give no `total`: only new rows go on. The cap is against an answer without end.
+    for _ in 0..100 {
+        let start = if out.is_empty() { "" } else { ",\"start\":${out.len()}" }
+        let got = try s.call("deezer.pageProfile", "{\"user_id\":${quoted(s.user)},\"tab\":\"$tab\",\"nb\":500$start}")
+        // What is here already is worth more than the failure of the rest.
+        if got is .Err(e) && !e.signed_out && !out.is_empty() { break }
+        let r = got?
+        let total: Option<u64> = .None
+        let before = out.len()
+        if r.get_view("TAB") is .Some(t) {
+            if t.get_view(tab) is .Some(list) {
+                total = .Some(num(list, "total"))
+                if list.get_view("data") is .Some(rows) {
+                    for i in 0..rows.len() {
+                        if rows.at_view(i) is .Some(row) {
+                            let id = text(row, key)
+                            if !seen.contains(id) {
+                                let _ = seen.insert(id.clone())
+                                out.push(make(row))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if out.is_empty() && total.is_none() { fail Failed { why: "Deezer didn't return your library" } }
+        let want = total ?? 0
+        if out.len() == before || (want > 0 && out.len() >= want) { break }
+    }
+    out
+}
+
+priv fn shelf(title: str, mut shelves: Vec<model.Shelf>, move albums: Vec<model.Album>, move playlists: Vec<model.Playlist>, move artists: Vec<model.Artist>) {
+    if albums.len() > 0 || playlists.len() > 0 || artists.len() > 0 {
+        shelves.push(model.Shelf { title: title.clone(), albums, playlists, artists })
+    }
+}
+
+/// A live station, as a song without an end.
+priv fn Session.radio(mut s: Session, id: str) -> model.Track needs { net.Http } fails { Failed } {
+    let r = s.call("livestream.getData", "{\"livestream_id\":${quoted(id)},\"supported_codecs\":[\"mp3\",\"aac\"]}")?
+    let stream = ""
+    if r.get_view("LIVESTREAM_URLS") is .Some(u) {
+        if u.get_view("data") is .Some(rates) {
+            for rate in ["320", "256", "192", "128", "96", "64", "56", "48", "32"] {
+                if stream != "" { break }
+                if rates.get_view(rate) is .Some(o) { stream = if text(o, "mp3") != "" { text(o, "mp3") } else { text(o, "aac") } }
+            }
+        }
+    }
+    if !std.text.starts_with(stream, "https://") { fail Failed { why: "This station can't be played" } }
+    let t = model.Track { id: "r$id", title: text(r, "LIVESTREAM_TITLE"), cover: image("misc", text(r, "LIVESTREAM_IMAGE_MD5")), artists: [model.Artist { id: "", name: s.lang.tr("Live radio") }], stream }
+    t
+}
+
+/// Every record of an artist's own; pageArtist gives only the first ones.
+priv fn Session.discography(mut s: Session, id: str) -> Option<Vec<model.Album>> needs { net.Http } {
+    let got = try s.call("album.getDiscography", "{\"art_id\":${quoted(id)},\"discography_mode\":\"all\",\"nb\":500,\"start\":0,\"nb_songs\":0}")
+    let .Ok(r) = got else { return .None }
+    let own = [a.1.clone() for a in all(r, "data", { d => (num(d, "ROLE_ID") == 0 && flag(d, "ARTISTS_ALBUMS_IS_OFFICIAL"), album(d)) }) if a.0]
+    if own.len() == 0 { .None } else { .Some(own) }
+}
+
+/// Someone's page: who follows them and whom they follow. "" is the person's own.
+priv fn Session.person_page(mut s: Session, id: str, mut page: model.Page) needs { net.Http } fails { Failed } {
+    s.mine()?
+    let who = if id == "" { s.user.clone() } else { id.clone() }
+    let counts: Vec<u64> = []
+    for tab in ["followers", "following"] {
+        let r = s.call("deezer.pageProfile", "{\"user_id\":${quoted(who)},\"tab\":\"$tab\",\"nb\":500}")?
+        if r.get_view("DATA") is .Some(d) {
+            if d.get_view("USER") is .Some(u) {
+                let c = person(u)
+                page.title = c.title.clone()
+                page.cover = c.cover.clone()
+            }
+        }
+        let cards = [c.clone() for c in all(r, "TAB.$tab.data", { d => person(d) }) if c.place != .Profile("")]
+        let total = cards.len()
+        if r.get_view("TAB") is .Some(t) { if t.get_view(tab) is .Some(list) { total = std.num.max(total, num(list, "total")) } }
+        counts.push(total)
+        page.shelves.push(model.Shelf { title: s.lang.tr(if tab == "followers" { "Followers" } else { "Following" }), cards })
+    }
+    let followers = if counts[0] == 1 { s.lang.tr("1 follower") } else { s.lang.fill("{} followers", ["${counts[0]}"]) }
+    let following = if counts[1] == 1 { s.lang.tr("1 following") } else { s.lang.fill("{} following", ["${counts[1]}"]) }
+    page.subtitle = "$followers • $following"
+    if who != s.user {
+        // Whether the person follows them is only said in the person's own list.
+        // shortcut: past 500 people followed the rest shows as not followed; ask by stretches if anyone gets there.
+        let own = s.call("deezer.pageProfile", "{\"user_id\":${quoted(s.user)},\"tab\":\"following\",\"nb\":500}")?
+        for c in all(own, "TAB.following.data", { d => person(d) }) { if c.place == .Profile(who.clone()) { page.saved = true } }
+    }
+}
+
+const SONG_BITS: str = r#"id title duration isExplicit album { id displayTitle cover { small: urls(pictureRequest: {height: 250, width: 250}) } } contributors { edges { node { ... on Artist { id name } } } }"#
+const ARTIST_BITS: str = r#"id name fansCount picture { small: urls(pictureRequest: {height: 250, width: 250}) }"#
+
+/// More rows than any list has: there are more, and Deezer does not say how many.
+const UNKNOWN: u64 = 1_000_000
+
+/// What the recommendations count on, or leave `out`. Songs come by stretches, each after the one before;
+/// artists all at once.
+priv fn Session.taste(mut s: Session, artists: bool, out: bool, from: u64, mut page: model.Page) needs { net.Http } fails { Failed } {
+    s.mine()?
+    page.title = s.lang.tr("Manage recommendations")
+    // Each list goes on by itself: the window keeps both.
+    let k: u64 = if out { 1 } else { 0 }
+    let next = if from == 0 { "" } else { s.taste_next[k].clone() }
+    if from > 0 && next == "" { return }
+    let side = if out { "bannedFromRecommendation" } else { "customizeRecommendations" }
+    let what = if artists { "artists" } else { "tracks" }
+    let bits = if artists { ARTIST_BITS } else { SONG_BITS }
+    let origin_of = if artists { "" } else if out { "bannedAt" } else { "metadata { trackOrigin addedAt }" }
+    // Beside the songs, how many artists there are and one of them.
+    let beside = if artists { "" } else { "some: artists(first: 1) { edges { node { $ARTIST_BITS } } } estimatedArtistsCount" }
+    let query = "query Taste($$first: Int, $$after: String) { me { $side { $what(first: $$first, after: $$after) { pageInfo { hasNextPage endCursor } edges { node { $bits isBannedFromRecommendation } $origin_of } } $beside } } }"
+    let cards: Vec<model.Card> = []
+    // A stretch may be all songs that were just taken out: go on until something shows.
+    for _ in 0..20 {
+        let after = if next == "" { "null" } else { quoted(next) }
+        let r = s.graph("Taste", "{\"first\":50,\"after\":$after}", query)?
+        let part = inside(r, ["data", "me", side.clone()])?
+        if artists {
+            for a in all(part, "artists.edges", { e => if e.get_view("node") is .Some(n) { (flag(n, "isBannedFromRecommendation") == out, node_artist(n)) } else { (false, model.Artist { id: "", name: "" }) } }) {
+                if a.0 { cards.push(model.Card { place: .Artist(a.1.id.clone()), title: a.1.name.clone(), sub: fans(a.1.fans, s.lang), cover: a.1.picture.clone(), round: true }) }
+            }
+        } else {
+            let lang = s.lang
+            for t in all(part, "tracks.edges", { e => taste_song(e, out, lang) }) { if t is .Some(x) { page.tracks.push(x.clone()) } }
+        }
+        if !artists && from == 0 && page.cover == "" {
+            let count = num(part, "estimatedArtistsCount")
+            page.note = if count == 1 { s.lang.tr("1 artist") } else { s.lang.fill("{} artists", ["$count"]) }
+            for p in all(part, "some.edges", { e => if e.get_view("node") is .Some(n) { node_artist(n).picture } else { "" } }) { page.cover = p.clone() }
+        }
+        let info = inside(part, [what.clone(), "pageInfo"])?
+        next = if flag(info, "hasNextPage") { text(info, "endCursor") } else { "" }
+        if next == "" || (!artists && !page.tracks.is_empty()) { break }
+    }
+    page.total = if next != "" && !artists { UNKNOWN } else { from + page.tracks.len() }
+    if !artists { s.taste_next[k] = next }
+    if artists { page.shelves = [model.Shelf { title: s.lang.tr("Artists"), cards }] }
+}
+
+/// None for one that was moved to the other list and is still in this one.
+priv fn taste_song(e: std.json.Value, out: bool, lang: model.Lang) -> Option<model.Track> {
+    let .Some(n) = e.get_view("node") else { return .None }
+    if flag(n, "isBannedFromRecommendation") != out { return .None }
+    let t = node_track(n)
+    if out { t.since = moment(text(e, "bannedAt")) }
+    if e.get_view("metadata") is .Some(m) { t.since = moment(text(m, "addedAt")) }
+    if !out { t.why = origin(if e.get_view("metadata") is .Some(m) { text(m, "trackOrigin") } else { "" }, lang) }
+    .Some(t)
+}
+
+/// The object at the end of these names.
+priv fn inside(v: std.json.Value, names: [str]) -> std.json.Value fails { Failed } {
+    let at = v.clone()
+    for n in names {
+        let next = if at.get_view(n) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+        at = next
+    }
+    if at.is_null() { fail Failed { why: "Deezer didn't return what was asked for" } }
+    at
+}
+
+@derive(Copy, Eq)
+pub enum BanWhat { Track, Artist }
+
+pub fn Session.ban(mut s: Session, id: str, target: BanWhat, on: bool) needs { net.Http } fails { Failed } {
+    s.mine()?
+    let what = match target { .Artist => "Artist", .Track => "Track" }
+    let key = match target { .Artist => "artistId", .Track => "trackId" }
+    let call = "${if on { "ban" } else { "unban" }}${what}FromRecommendation"
+    let r = s.graph("Ban", "{\"id\":${quoted(id)}}", "mutation Ban($$id: String!) { $call($key: $$id) { __typename } }")?
+    let _ = inside(r, ["data", call])?
+}
+
+pub fn Session.notices(mut s: Session) -> Vec<model.Notice> needs { net.Http } fails { Failed } {
+    s.mine()?
+    [n.clone() for n in all(s.call("deezer.userMenu", "{\"checksum\":false}")?, "NOTIFICATIONS.data", { d => notice(d) }) if n.id != ""]
+}
+
+pub fn Session.notice_read(mut s: Session, id: str) needs { net.Http } fails { Failed } {
+    let _ = s.change("notification.markAsRead", "{\"notif_ids\":[${quoted(id)}]}")?
+}
+
+/// All that `place` shows, its tracks from number `from` on.
+pub fn Session.page(mut s: Session, place: model.Place, from: u64) -> model.Page needs { net.Http } fails { Failed } {
+    s.ready()?
+    s.hearts()
+    let page = model.Page { place: place.clone() }
+    match place {
+        .Home => {
+            page.title = s.lang.tr("Home")
+            page.shelves = s.own_page("home")?
+        }
+        .Channel(path) => {
+            let r = s.sections(path)?
+            page.title = if path == "channels/explore" { s.lang.tr("Explore") } else { text(r, "title") }
+            page.shelves = shelves_of(r, s.lang)
+            // Without an account Deezer leaves the door to the radios out.
+            let radios: model.Place = .Channel("channels/radios")
+            if path == "channels/explore" && page.shelves.len() > 0 {
+                let there = false
+                for sh in page.shelves { for c in sh.cards { if c.place == radios { there = true } } }
+                if !there { page.shelves[0].cards.push(model.Card { place: radios, title: s.lang.tr("Radios"), color: .Some(0x262322) }) }
+            }
+        }
+        .Mix(of) if after(of, "live:") is .Some(_) => page.tracks = [s.radio(after(of, "live:") ?? "")?]
+        .Mix(of) if after(of, "smart:") is .Some(_) => {
+            let r = s.call("deezer.pageSmartTracklist", "{\"smarttracklist_id\":${quoted(after(of, "smart:") ?? "")}}")?
+            if r.get_view("DATA") is .Some(d) {
+                page.title = text(d, "TITLE")
+                page.subtitle = text(d, "SUBTITLE")
+                if d.get_view("COVER") is .Some(p) { page.cover = image(text(p, "TYPE"), text(p, "MD5")) }
+            }
+            page.tracks = all(r, "SONGS.data", { d => track(d) })
+            page.total = page.tracks.len()
+        }
+        .Mix(of) => {
+            let id = of.clone()
+            let method = "song.getSearchTrackMix"
+            let body = ""
+            if after(of, "track:") is .Some(x) { id = x; body = "{\"sng_id\":${quoted(id)},\"start_with_input_track\":true}" }
+            if after(of, "artist:") is .Some(x) { id = x; method = "smart.getSmartRadio"; body = "{\"art_id\":${quoted(id)}}" }
+            if after(of, "flow:") is .Some(x) { id = x; s.mine()?; s.ready()?; method = "radio.getUserRadio"; body = "{\"user_id\":${quoted(s.user)},\"config_id\":${quoted(id)}}" }
+            if of == "library" { s.mine()?; method = "tracklist.getShuffledCollection"; body = "{\"nb\":100,\"start\":0}" }
+            page.title = "Mix"
+            page.tracks = all(s.call(method, body)?, "data", { d => track(d) })
+            page.total = page.tracks.len()
+        }
+        .Podcasts => {
+            page.title = s.lang.tr("Podcasts")
+            page.shelves = [model.Shelf { title: s.lang.tr("Podcasts"), cards: s.tab("shows", "SHOW_ID", { d => show(d) })? }]
+        }
+        .Show(id) => {
+            s.ready()?
+            let r = s.call("deezer.pageShow", "{\"show_id\":${quoted(id)},\"user_id\":${quoted(s.user)},\"country\":${quoted(s.country)},\"lang\":${quoted(s.lang.names().0)},\"start\":$from,\"nb\":$PAGE}")?
+            if r.get_view("DATA") is .Some(d) {
+                let c = show(d)
+                page.title = c.title.clone()
+                page.cover = c.cover.clone()
+                page.explicit = c.explicit
+                page.subtitle = text(d, "LABEL_NAME")
+                page.about = untagged(text(d, "SHOW_DESCRIPTION"))
+            }
+            page.saved = flag(r, "FAVORITE_STATUS")
+            page.tracks = all(r, "EPISODES.data", { d => episode(d) })
+            if r.get_view("EPISODES") is .Some(e) { page.total = num(e, "total") }
+        }
+        // pageSearch ignores `start`: further tracks come from search.music. Its `start` counts songs it then
+        // leaves out, so asking from `from` would repeat some. Its list from 0 begins with the songs of
+        // pageSearch and is short enough to ask for whole; what is past `from` is the rest.
+        .Search(query) if from > 0 => {
+            page.title = query.clone()
+            let r = s.call("search.music", "{\"query\":${quoted(query)},\"start\":0,\"nb\":2000,\"filter\":\"ALL\",\"output\":\"TRACK\"}")?
+            let found = all(r, "data", { d => track(d) })
+            for i in from..found.len() { page.tracks.push(found[i].clone()) }
+            page.total = from + page.tracks.len()
+        }
+        .Search(query) => {
+            page.title = query.clone()
+            let r = s.call("deezer.pageSearch", "{\"query\":${quoted(query)},\"start\":0,\"nb\":50,\"suggest\":true,\"artist_suggest\":true,\"top_tracks\":true}")?
+            page.tracks = all(r, "TRACK.data", { d => track(d) })
+            if r.get_view("TRACK") is .Some(t) { page.total = num(t, "total") }
+            let user = s.user.clone()
+            shelf(s.lang.tr("Artists"), mut page.shelves, [], [], all(r, "ARTIST.data", { d => artist(d) }))
+            shelf(s.lang.tr("Albums"), mut page.shelves, all(r, "ALBUM.data", { d => album(d) }), [], [])
+            shelf(s.lang.tr("Playlists"), mut page.shelves, [], all(r, "PLAYLIST.data", { d => playlist(d, user) }), [])
+            let shows = all(r, "SHOW.data", { d => show(d) })
+            if shows.len() > 0 { page.shelves.push(model.Shelf { title: s.lang.tr("Podcasts"), cards: shows }) }
+        }
+        .Album(id) => {
+            let r = s.call("deezer.pageAlbum", "{\"alb_id\":${quoted(id)},\"lang\":${quoted(s.lang.names().0)},\"start\":$from,\"nb\":2000,\"header\":true,\"tab\":0}")?
+            if r.get_view("DATA") is .Some(d) {
+                let a = album(d)
+                page.title = a.title.clone()
+                page.subtitle = std.text.join([x.name.clone() for x in a.artists], ", ")
+                page.by = a.artists.clone()
+                page.cover = a.cover.clone()
+                page.explicit = a.explicit
+                page.note = std.text.join([x.clone() for x in [a.date.clone(), fans(num(d, "NB_FAN"), s.lang)] if x != ""], " • ")
+            }
+            page.saved = flag(r, "FAVORITE_STATUS")
+            page.tracks = all(r, "SONGS.data", { d => track(d) })
+            if r.get_view("SONGS") is .Some(songs) { page.total = num(songs, "total") }
+        }
+        .Artist(id) => {
+            let r = s.call("deezer.pageArtist", "{\"art_id\":${quoted(id)},\"lang\":${quoted(s.lang.names().0)},\"start\":0,\"nb\":100}")?
+            if r.get_view("DATA") is .Some(d) {
+                let a = artist(d)
+                page.title = a.name.clone()
+                page.subtitle = fans(a.fans, s.lang)
+                page.cover = a.picture.clone()
+            }
+            page.saved = flag(r, "FAVORITE_STATUS")
+            if r.get_view("BIO") is .Some(b) { page.about = untagged(text(b, "BIO")) }
+            page.tracks = all(r, "TOP.data", { d => track(d) })
+            page.total = page.tracks.len()
+            let user = s.user.clone()
+            shelf(s.lang.tr("Discography"), mut page.shelves, s.discography(id) ?? all(r, "ALBUMS.data", { d => album(d) }), [], [])
+            shelf(s.lang.tr("Similar artists"), mut page.shelves, [], [], all(r, "RELATED_ARTISTS.data", { d => artist(d) }))
+            shelf(s.lang.tr("Playlists"), mut page.shelves, [], all(r, "RELATED_PLAYLIST.data", { d => playlist(d, user) }), [])
+        }
+        .Playlist(id) => s.tracklist(id, from, mut page)?
+        .Loved => {
+            s.mine()?
+            s.tracklist(s.loved_list.clone(), from, mut page)?
+            page.title = s.lang.tr("Favorite songs")
+            for t in mut page.tracks { t.loved = true }
+            return page
+        }
+        .Albums => {
+            page.title = s.lang.tr("Albums")
+            shelf(s.lang.tr("Albums"), mut page.shelves, s.tab("albums", "ALB_ID", { d => album(d) })?, [], [])
+        }
+        .Artists => {
+            page.title = s.lang.tr("Artists")
+            shelf(s.lang.tr("Artists"), mut page.shelves, [], [], s.tab("artists", "ART_ID", { d => artist(d) })?)
+        }
+        .Playlists => {
+            page.title = s.lang.tr("Playlists")
+            // Known only once the session is open.
+            s.ready()?
+            let user = s.user.clone()
+            shelf(s.lang.tr("Playlists"), mut page.shelves, [], s.tab("playlists", "PLAYLIST_ID", { d => playlist(d, user) })?, [])
+        }
+        // One page of the latest 100, each song once: nothing further is asked for.
+        .Account => {
+            page.title = s.lang.tr("Settings")
+            page.own = .Some(s.own_account()?)
+        }
+        .History => {
+            s.mine()?
+            page.title = s.lang.tr("History")
+            if from == 0 {
+                let seen: std.Set<str> = []
+                for t in all(s.call("user.getSongsHistory", "{\"nb\":100,\"start\":0}")?, "data", { d => track(d) }) {
+                    if !seen.contains(t.id) {
+                        let _ = seen.insert(t.id.clone())
+                        page.tracks.push(t.clone())
+                    }
+                }
+                page.total = page.tracks.len()
+                if page.total > 0 { page.cover = page.tracks[0].cover.clone() }
+            }
+        }
+        .Profile(id) => s.person_page(id, mut page)?
+        .Taste { artists, out } => s.taste(artists, out, from, mut page)?
+        .Flow => {
+            s.mine()?
+            page.title = "Flow"
+            let r = s.call("radio.getUserRadio", "{\"user_id\":${quoted(s.user)}}")?
+            page.tracks = all(r, "data", { d => track(d) })
+            page.total = page.tracks.len()
+        }
+    }
+    s.mark(mut page.tracks)
+    page
+}
+
+priv fn verses(r: std.json.Value) -> model.Lyrics {
+    // Blank lines of the timed list carry no time.
+    let timed: Vec<model.Verse> = []
+    for v in all(r, "LYRICS_SYNC_JSON", { d => (text(d, "milliseconds"), text(d, "line")) }) {
+        if v.0 != "" { timed.push(model.Verse { ms: std.text.parse_u64(v.0) ?? 0, words: v.1.clone() }) }
+    }
+    if timed.len() > 0 { return .Timed(timed) }
+    let words = text(r, "LYRICS_TEXT")
+    if words == "" { .Missing } else { .Plain(words) }
+}
+
+/// A question to Deezer's newer interface. Its pass is short-lived and asked for each time.
+priv fn Session.graph(s: Session, name: str, vars: str, query: str) -> std.json.Value needs { net.Http } fails { Failed } {
+    let ask = if s.arl == "" {
+        net.Request { url: "https://auth.deezer.com/login/anonymous?jo=p&rto=c" }
+    } else {
+        net.Request { method: "POST", url: "https://auth.deezer.com/login/arl?jo=p&rto=c&i=c", headers: [("Cookie", "arl=${s.arl}")] }
+    }
+    let pass = text(answer(exchange(ask)?)?, "jwt")
+    if pass == "" { fail Failed { why: "Deezer didn't give permission for this" } }
+    answer(exchange(net.Request {
+        method: "POST"
+        url: "https://pipe.deezer.com/api/"
+        headers: [("Content-Type", "application/json"), ("Authorization", "Bearer $pass")]
+        body: std.text.into_bytes("{\"operationName\":\"$name\",\"variables\":$vars,\"query\":${quoted(query)}}").into_vec()
+    })?)?
+}
+
+/// The newer lyrics, which more songs have.
+priv fn Session.new_words(s: Session, track: str) -> model.Lyrics needs { net.Http } fails { Failed } {
+    let r = s.graph("Lyrics", "{\"trackId\":${quoted(track)}}", "query Lyrics($$trackId: String!) { track(trackId: $$trackId) { lyrics { synchronizedLines { line milliseconds } } } }")?
+    let timed = [model.Verse { ms: l.0, words: l.1.clone() } for l in all(r, "data.track.lyrics.synchronizedLines", { d => (num(d, "milliseconds"), text(d, "line")) })]
+    if timed.len() > 0 { return .Timed(timed) }
+    // Untimed words come from the older call.
+    .Missing
+}
+
+pub fn Session.words(mut s: Session, track: str) -> model.Lyrics needs { net.Http } fails { Failed } {
+    if (try s.new_words(track)) is .Ok(.Timed(lines)) { return .Timed(lines.clone()) }
+    try {
+        verses(s.call("song.getLyrics", "{\"sng_id\":${quoted(track)}}")?)
+    } catch {
+        Failed { why, with, signed_out, code } => {
+            // How it says that there are none.
+            if code != "DATA_ERROR" { fail Failed { why, with, signed_out, code } }
+            .Missing
+        }
+    }
+}
+
+/// A change to the library, which needs an account.
+fn Session.change(mut s: Session, method: str, body: str) -> std.json.Value needs { net.Http } fails { Failed } {
+    s.mine()?
+    s.call(method, body)?
+}
+
+pub fn Session.love(mut s: Session, track: str, on: bool) needs { net.Http } fails { Failed } {
+    let method = if on { "favorite_song.add" } else { "favorite_song.remove" }
+    let _ = s.change(method, "{\"SNG_ID\":${quoted(track)}}")?
+    if on {
+        let _ = s.loved.insert(track.clone())
+    } else {
+        let _ = s.loved.remove(track)
+    }
+}
+
+pub fn Session.dislike(mut s: Session, track: str) needs { net.Http } fails { Failed } {
+    let _ = s.change("favorite_dislike.add", "{\"ID\":${quoted(track)},\"TYPE\":\"song\"}")?
+}
+
+/// What people search for that starts like `of`, at most 8. A failure gives none: it is not worth telling.
+pub fn Session.suggest(mut s: Session, of: str) -> Vec<str> needs { net.Http } {
+    let got = try s.call("search_getSuggestedQueries", "{\"QUERY\":${quoted(of)}}")
+    let .Ok(r) = got else { return [] }
+    let words = [w.clone() for w in all(r, "SUGGESTION", { d => text(d, "QUERY") }) if w != ""]
+    words.truncate(8)
+    words
+}
+
+pub fn Session.save(mut s: Session, place: model.Place, on: bool) needs { net.Http } fails { Failed } {
+    if place is .Profile(id) {
+        let _ = s.change(if on { "friend.follow" } else { "friend.unfollow" }, "{\"friend_id\":${quoted(id)}}")?
+        return
+    }
+    let (what, key, id) = match place {
+        .Album(id) => ("album", "ALB_ID", id.clone()),
+        .Artist(id) => ("artist", "ART_ID", id.clone()),
+        .Playlist(id) => ("playlist", if on { "PARENT_PLAYLIST_ID" } else { "PLAYLIST_ID" }, id.clone()),
+        .Show(id) => ("show", "SHOW_ID", id.clone()),
+        _ => return,
+    }
+    let _ = s.change("$what.${if on { "addFavorite" } else { "deleteFavorite" }}", "{\"$key\":${quoted(id)}}")?
+}
+
+priv fn songs(tracks: Vec<str>) -> str { std.text.join(["[${quoted(t)},0]" for t in tracks], ",") }
+
+/// How Deezer refuses songs when one of them is in the playlist already.
+const REPEATED: str = "ERROR_DATA_EXISTS"
+
+/// Adds the ones that are not in the playlist yet; false when they all were.
+pub fn Session.add_to(mut s: Session, playlist: str, tracks: Vec<str>) -> bool needs { net.Http } fails { Failed } {
+    let send = "{\"playlist_id\":${quoted(playlist)},\"offset\":-1,\"songs\":"
+    match try s.change("playlist.addSongs", "$send[${songs(tracks)}]}") {
+        .Ok(_) => return true
+        .Err(e) => if e.code != REPEATED { fail e.clone() }
+    }
+    if tracks.len() < 2 { return false }
+    // One repeated song keeps all of them out: send the rest.
+    let seen: std.Set<str> = []
+    for id in all(s.call("playlist.getSongs", "{\"playlist_id\":${quoted(playlist)},\"start\":0,\"nb\":10000}")?, "data", { d => text(d, "SNG_ID") }) { let _ = seen.insert(id.clone()) }
+    let fresh = [t.clone() for t in tracks if seen.insert(t.clone())]
+    if fresh.is_empty() { return false }
+    let _ = s.change("playlist.addSongs", "$send[${songs(fresh)}]}")?
+    true
+}
+
+pub fn Session.remove_from(mut s: Session, playlist: str, tracks: Vec<str>) needs { net.Http } fails { Failed } {
+    let _ = s.change("playlist.deleteSongs", "{\"playlist_id\":${quoted(playlist)},\"songs\":[${songs(tracks)}]}")?
+}
+
+pub fn Session.edit_playlist(mut s: Session, id: str, title: str, about: str, kind: u64) needs { net.Http } fails { Failed } {
+    let _ = s.change("playlist.update", "{\"playlist_id\":${quoted(id)},\"title\":${quoted(title)},\"description\":${quoted(about)},\"status\":$kind,\"songs\":[]}")?
+}
+
+pub fn Session.delete_playlist(mut s: Session, id: str) needs { net.Http } fails { Failed } {
+    let _ = s.change("playlist.delete", "{\"playlist_id\":${quoted(id)}}")?
+}
+
+pub fn Session.new_playlist(mut s: Session, title: str, about: str, kind: u64, tracks: Vec<str>) needs { net.Http } fails { Failed } {
+    // The same song twice is refused.
+    let seen: std.Set<str> = []
+    let once = [t.clone() for t in tracks if seen.insert(t.clone())]
+    let _ = s.change("playlist.create", "{\"title\":${quoted(title)},\"description\":${quoted(about)},\"status\":$kind,\"songs\":[${songs(once)}]}")?
+}

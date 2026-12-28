@@ -1,0 +1,211 @@
+namespace sound
+
+fn le(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
+
+/// A mono 8 kHz 16-bit WAV of a square wave.
+fn wav(ms: u64) -> std.bytes.Bytes {
+    let data = ms * 16
+    let b = std.bytes.Bytes.with_capacity(data + 44)
+    b.push_str("RIFF")
+    le(mut b, (data + 36).to_u32())
+    b.push_str("WAVEfmt ")
+    le(mut b, 16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    le(mut b, 8000)
+    le(mut b, 16000)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    le(mut b, data.to_u32())
+    for i in 0..ms * 8 { b.push_u16_le(if i / 20 % 2 == 0 { 1000 } else { 64536 }) }
+    b
+}
+
+/// Gives mpv's threads time, where there is no event to wait for.
+fn settle(ms: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms)) ?? () }
+
+/// Polls until `done`, for at most 10 s.
+fn until(s: Speaker, done: State -> bool) -> State needs { Mpv, std.tasks.Tasks, std.test.Asserts } fails { std.tasks.Cancelled } {
+    for _ in 0..1000 {
+        let now = s.state()
+        if done(now) { return now }
+        std.tasks.sleep(std.time.millis(10))?
+    }
+    let last = s.state()
+    std.test.fail_msg("timed out at ${last.at_ms}/${last.total_ms} ${last.ended} ${last.failed}")
+    s.state()
+}
+
+fn start(s: Speaker, clip: std.bytes.Bytes) needs { Mpv } {
+    s.begin(.Some(clip.len()))
+    s.push(clip.view_of())
+    s.finish()
+}
+
+test "plays to the end, and can go back" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        defer s.close()
+        s.volume(0.5)
+        start(s, wav(600))
+        let end = until(s) { now => now.ended || now.failed }?
+        assert end.ended && !end.failed
+        assert end.total_ms == 600
+        // Paused, so that a slow machine cannot miss it: the rest of the clip lasts half a second.
+        s.pause()
+        s.seek(100)
+        settle(200)
+        let back = s.state()
+        assert !back.ended && !back.failed && back.at_ms == 100
+        s.play()
+        let again = until(s) { now => now.ended || now.failed }?
+        assert again.ended && !again.failed
+    }
+}
+
+test "seeks, also before it has loaded, and pauses" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        defer s.close()
+        s.pause()
+        start(s, wav(5000))
+        s.seek(3000)
+        assert s.state().at_ms == 3000
+        let there = until(s) { now => now.total_ms == 5000 }?
+        settle(200)
+        assert there.at_ms == 3000 && s.state().at_ms == 3000
+        s.seek(1000)
+        s.play()
+        let _ = until(s) { now => now.at_ms > 1200 && now.at_ms < 2500 }?
+    }
+}
+
+test "the old position never shows after a seek" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        defer s.close()
+        start(s, wav(60000))
+        let _ = until(s) { now => now.at_ms > 50 }?
+        for to in [40000u64, 10000, 50000, 20000] {
+            s.seek(to)
+            for _ in 0..60 {
+                let now = s.state().at_ms
+                assert now >= to && now < to + 5000
+                settle(5)
+            }
+        }
+        // And it moves on.
+        let _ = until(s) { now => now.at_ms > 20100 }?
+    }
+}
+
+test "a seek past what has arrived waits for it" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        defer s.close()
+        let clip = wav(60000)
+        let all = clip.view_of()
+        s.begin(.Some(clip.len()))
+        s.push(all[0..700000])
+        let _ = until(s) { now => now.at_ms > 100 }?
+        s.seek(50000)
+        settle(200)
+        assert !s.state().ended && !s.state().failed
+        s.push(all[700000..clip.len()])
+        s.finish()
+        let there = until(s) { now => now.at_ms > 50200 || now.failed }?
+        assert !there.failed && !there.ended
+    }
+}
+
+test "bytes can arrive from another thread" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        defer s.close()
+        s.begin(.None)
+        let feed = s.feed()
+        scope {
+            let feeder = fork {
+                let clip = wav(800)
+                let all = clip.view_of()
+                loop (from: u64 = 0) {
+                    if from >= all.len() { break }
+                    let to = std.num.min(from + 1000, all.len())
+                    let _ = feed.push(all[from..to])
+                    settle(20)
+                    continue(to)
+                }
+                feed.finish()
+            }
+            feeder.join_ok()
+            let end = until(s) { now => now.ended || now.failed }?
+            assert end.ended && !end.failed && end.total_ms == 800
+        }
+        s.begin(.None)
+        assert !feed.push(std.bytes.of_str("late"))
+    }
+}
+
+test "a track can be dropped or closed while it waits for bytes" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        defer s.close()
+        s.begin(.Some(100000))
+        settle(100)
+        start(s, wav(200))
+        let end = until(s) { now => now.ended || now.failed }?
+        assert end.ended && !end.failed
+        s.begin(.None)
+        let clip = wav(1000)
+        s.push(clip.view_of()[0..100])
+        settle(100)
+    }
+}
+
+test "50 quick changes leave the last track playing" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        defer s.close()
+        let clip = wav(2000)
+        for i in 0..50 {
+            s.begin(.Some(clip.len()))
+            s.push(clip.view_of()[0..(i * 600)])
+            if i % 7 == 0 { settle(15) }
+            let now = s.state()
+            assert !now.ended && !now.failed
+        }
+        start(s, wav(300))
+        let end = until(s) { now => now.ended || now.failed }?
+        assert end.ended && !end.failed && end.total_ms == 300
+    }
+}
+
+test "what is not sound fails, and so does a missing output" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        defer s.close()
+        s.begin(.None)
+        let junk = std.bytes.of_str("this is not a song".repeat(100))
+        s.push(junk)
+        s.finish()
+        let end = until(s) { now => now.failed || now.ended }?
+        assert end.failed
+        let mute = Speaker.with_output("no-such-output")?
+        defer mute.close()
+        start(mute, wav(200))
+        assert until(mute) { now => now.failed || now.ended }?.failed
+    }
+}
+
+test "a feed outlives its speaker" {
+    provide { Mpv, std.tasks.PoolTasks } {
+        let s = Speaker.with_output("null")?
+        s.begin(.None)
+        let feed = s.feed()
+        assert feed.push(std.bytes.of_str("RIFF"))
+        s.close()
+        assert !feed.push(std.bytes.of_str("WAVE"))
+        feed.finish()
+    }
+}

@@ -1,0 +1,75 @@
+/// Sound.
+namespace sound
+
+pub shareable extern service Mpv {
+    priv fn open(ao: [u8]) -> u64 = "bs_new"
+    priv fn begin(h: u64, size: u64) = "bs_begin"
+    priv fn track(h: u64) -> u64 = "bs_track"
+    priv fn push(h: u64, track: u64, bytes: [u8]) -> bool = "bs_push"
+    priv fn finish(h: u64, track: u64) = "bs_finish"
+    priv fn pause(h: u64, on: i32) = "bs_pause"
+    priv fn seek(h: u64, ms: u64) = "bs_seek"
+    priv fn volume(h: u64, v: f32) = "bs_volume"
+    priv fn state(h: u64, mut at_ms: u64, mut total_ms: u64, mut flags: u32) = "bs_state"
+    priv fn close(h: u64) = "bs_close"
+}
+
+/// libmpv could not be started, or has no such output.
+@derive(Copy, Show)
+pub struct Failed {}
+
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub at_ms: u64
+    /// 0 while it is not known.
+    pub total_ms: u64
+    pub ended: bool
+    pub failed: bool
+}
+
+/// Plays one track at a time from bytes in memory. It belongs to one thread; another one that
+/// brings the bytes takes a `Feed`. Call `state` regularly: a seek asked while loading is applied there.
+pub linear struct Speaker { priv h: u64 }
+
+pub fn Speaker.new() -> Speaker needs { Mpv } fails { Failed } { Speaker.with_output("")? }
+
+/// Through the mpv audio output of that name; "null" is silent, for tests.
+pub fn Speaker.with_output(ao: str) -> Speaker needs { Mpv } fails { Failed } {
+    let h = Mpv.open(std.bytes.of_str(ao))
+    if h == 0 { fail Failed {} }
+    Speaker { h }
+}
+
+/// Drops the track that plays and starts another, of `size` bytes if that is known. Stays paused if paused.
+pub fn Speaker.begin(s: Speaker, size: Option<u64>) needs { Mpv } { Mpv.begin(s.h, size ?? 0) }
+pub fn Speaker.push(s: Speaker, bytes: [u8]) needs { Mpv } { let _ = s.feed().push(bytes) }
+/// All the bytes are in.
+pub fn Speaker.finish(s: Speaker) needs { Mpv } { s.feed().finish() }
+
+/// Where the bytes of one track go, from any thread. It stays safe after the next `begin` or `close`.
+@derive(Copy)
+pub struct Feed { priv h: u64, priv track: u64 }
+
+/// The feed of the track that `begin` started last.
+pub fn Speaker.feed(s: Speaker) -> Feed needs { Mpv } { Feed { h: s.h, track: Mpv.track(s.h) } }
+/// False once that track has been dropped: stop fetching it.
+pub fn Feed.push(f: Feed, bytes: [u8]) -> bool needs { Mpv } { Mpv.push(f.h, f.track, bytes) }
+pub fn Feed.finish(f: Feed) needs { Mpv } { Mpv.finish(f.h, f.track) }
+pub fn Speaker.play(s: Speaker) needs { Mpv } { Mpv.pause(s.h, 0) }
+pub fn Speaker.pause(s: Speaker) needs { Mpv } { Mpv.pause(s.h, 1) }
+pub fn Speaker.seek(s: Speaker, ms: u64) needs { Mpv } { Mpv.seek(s.h, ms) }
+/// The gain, 0 to 1. The caller applies the curve.
+pub fn Speaker.volume(s: Speaker, v: f32) needs { Mpv } { Mpv.volume(s.h, v) }
+
+pub fn Speaker.state(s: Speaker) -> State needs { Mpv } {
+    let at_ms: u64 = 0
+    let total_ms: u64 = 0
+    let flags: u32 = 0
+    Mpv.state(s.h, mut at_ms, mut total_ms, mut flags)
+    State { at_ms, total_ms, ended: flags & 1 != 0, failed: flags & 2 != 0 }
+}
+
+pub fn Speaker.close(move s: Speaker) needs { Mpv } {
+    let Speaker { h } = s
+    Mpv.close(h)
+}

@@ -1,0 +1,174 @@
+/// What covers the page: what plays next, or the words of what plays.
+namespace bleedzer
+
+pub fn full_screen(s: State, mut v: ui.View<Msg>) {
+    // The words are white on a dark colour in any theme.
+    let tint = if s.panel == .Words { if s.playing.track is .Some(t) { s.tints.lookup(t.cover) ?? black() } else { black() } } else { s.look.bg }
+    let st = v.style(ui.Style { bg: .Some(tint), clip_children: true })
+    v.col("full", ui.Box { h: .Fill, style: st }) { mut v => if s.panel == .Queue { queue(s, mut v) } else { words(s, mut v) } }
+}
+
+priv fn big_cover(s: State, mut v: ui.View<Msg>, side: f32, radius: f32) {
+    let url = if s.playing.track is .Some(t) { t.cover.clone() } else { "" }
+    cover(s, mut v, "cover", url, HERO, side, radius)
+}
+
+priv fn queue(s: State, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, justify: .End, pad: ui.Insets.xy(40.0, 0.0) }) { mut v => icon_button(mut v, s.look, "close", s.look.tr("Close queue"), .Down, s.look.ink, .Show(.Queue)) }
+    let side = std.num.clamp(s.width * 0.25, 220.0, 319.0)
+    v.row("body", ui.Box { h: .Fill, gap: 49.0, pad: ui.Insets { left: 77.0, top: 0.0, right: 68.0, bottom: 0.0 } }) { mut v =>
+        v.col("now", ui.Box { w: .Fixed { pt: side }, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 33.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            big_cover(s, mut v, side, 16.0)
+            let .Some(t) = s.playing.track else { return }
+            v.row("acts", ui.Box { w: .Hug, h: .Fixed { pt: 60.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                if t.stream.is_empty() {
+                    icon_button(mut v, s.look, "sing", s.look.tr("Lyrics"), .Mic, s.look.ink, .Show(.Words))
+                    if s.account.is_some() { add_button(mut v, s.look, t); love_button(mut v, s.look, t) }
+                }
+                dots_button(mut v, s.look, t)
+            }
+            v.text_box("t", t.title, .Fill, .Fixed { pt: 26.0 }, v.style(ui.Style { color: .Some(s.look.ink), font: ui.Font.aligned(18.0, BOLD, .Center) }))
+            v.text_box("a", t.by(), .Fill, .Fixed { pt: 20.0 }, v.style(ui.Style { color: .Some(s.look.muted), font: ui.Font.aligned(14.0, REGULAR, .Center) }))
+        }
+        v.col("next", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 33.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let total: u64 = 0
+            for t in s.queue { total += t.ms }
+            v.row("t", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 5.0 }) { mut v =>
+                say(mut v, "t", s.look.tr("Queue"), s.look.ink, 14.0)
+                if s.queue.is_empty() { return }
+                say(mut v, "n", "· ${count_of(s.look, s.queue.len())} · ${long_time(s.look, total)}", s.look.muted, 14.0)
+                v.spacer("air", .Fill, .Fixed { pt: 1.0 })
+                if s.account.is_some() { icon_button(mut v, s.look, "keep", s.look.tr("Save the queue as a playlist"), .Plus, s.look.ink, .ListOf(.Queue)) }
+                if s.queue.len() > 1 { icon_button(mut v, s.look, "clear", s.look.tr("Clear the queue"), .Trash, s.look.ink, .ClearQueue) }
+            }
+            rule(mut v, s.look, "edge")
+            queue_rows(s, mut v)
+        }
+    }
+}
+
+/// 16620000 as "4 hr 37 min".
+pub fn long_time(look: Look, ms: u64) -> str {
+    let m = ms / 60000
+    if m >= 60 { look.fill("{} hr {} min", ["${m / 60}", "${m % 60}"]) } else { look.fill("{} min", ["$m"]) }
+}
+
+priv fn queue_rows(s: State, mut v: ui.View<Msg>) {
+    if s.queue.is_empty() {
+        v.spacer("air", .Fill, .Fixed { pt: 24.0 })
+        say(mut v, "none", s.look.tr("The queue is empty."), s.look.muted, 14.0)
+        return
+    }
+    let (view, most) = s.queue_view()
+    let at = s.queue_part()
+    let names = s.width >= 1100.0
+    v.row("rows", ui.Box { h: .Fixed { pt: view } }) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true })
+        v.list("list", ui.Box { h: .Fill, style: clip }, at) { mut v =>
+            for i in at.first..at.end { queue_row(s, mut v, i - 1, names) }
+        }
+        v.on_input { move ev => if ev.kind is .Wheel { dy, .. } { .Send(.QueueBy(dy)) } else { .Pass } }
+        moving_bar(s, mut v, view, most, std.num.min(s.queue_scroll, most)) { r => .QueueTo(r) }
+    }
+}
+
+priv fn queue_row(s: State, mut v: ui.View<Msg>, i: u64, names: bool) {
+    let t = s.queue[i].clone()
+    let here = i == s.queue_at
+    let more = if here { s.look.ember } else { s.look.muted }
+    let (taken, target) = if s.drag is .Some(d) { (d.row == i, d.to == i && d.to != d.row) } else { (false, false) }
+    let st = v.style(ui.Style { opacity: if taken { 0.4 } else { 1.0 }, border_w: 1.0, border: .Some(if target { s.look.ember } else { ui.Color.clear() }), ..hit_style(s.look, .None, 12.0) })
+    v.row_ix(i + 1, ui.Box { h: .Fixed { pt: TRACK_H }, gap: 8.0, align: .Center, style: st, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.on_click(.Jump(i))
+        v.row("grip", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: v.style(hit_style(s.look, .None, 6.0)) }) { mut v =>
+            v.on_drag { e => match e.kind { .Start | .Move => .Some(.Drag { row: i, y: e.y }), .End => .Some(.Drop), .Cancel => .Some(.DragOff) } }
+            v.on_click(.Nothing)
+            v.describe_click_label(s.look.tr("Move, by dragging it or with the arrows up and down"))
+            if i > 0 { v.on_key(.Up, ui.Mods {}, .MoveRow { row: i, to: i - 1 }) }
+            v.on_key(.Down, ui.Mods {}, .MoveRow { row: i, to: i + 1 })
+            draw_icon(mut v, "i", .Grip, 14.0, s.look.muted)
+        }
+        hint(mut v, "grip", s.look.tr("Move"))
+        track_art(s, mut v, t, here, 40.0)
+        v.spacer("air", .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+        v.col("t", ui.Box {}) { mut v =>
+            one_in(mut v, "t", t.title, if here { s.look.ember } else { s.look.ink }, 15.0, SEMI)
+            if !names { one(mut v, "a", t.by(), s.look.muted, 13.0) }
+        }
+        row_buttons(s, mut v, t)
+        if names { v.col("a", ui.Box { w: .Fixed { pt: 132.0 } }) { mut v => one(mut v, "t", t.by(), more, 14.0) } }
+        v.col("d", ui.Box { w: .Fixed { pt: 64.0 } }) { mut v => say(mut v, "t", clock(t.ms), more, 14.0) }
+        if here { v.spacer("drop", .Fixed { pt: 32.0 }, .Fixed { pt: 1.0 }) } else { icon_button(mut v, s.look, "drop", s.look.tr("Remove from queue"), .Close, s.look.muted, .Remove(i)) }
+    }
+}
+
+priv fn words(s: State, mut v: ui.View<Msg>) {
+    let look = look_of(s.tone, false, s.look.lang)
+    v.row("head", ui.Box { h: .Fixed { pt: WORDS_TOP }, align: .Center, pad: ui.Insets.xy(40.0, 0.0) }) { mut v => icon_button(mut v, look, "close", look.tr("Close lyrics"), .Close, look.ink, .Show(.Words)) }
+    let side = std.num.clamp(s.width * 0.281, 240.0, 360.0)
+    v.row("body", ui.Box { h: .Fill, gap: 64.0, align: .Center, pad: ui.Insets { left: 95.0, top: 0.0, right: 64.0, bottom: 0.0 } }) { mut v =>
+        big_cover(s, mut v, side, 24.0)
+        v.col("words", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 64.0 }) { mut v => lines_of(s, mut v, look) }
+    }
+}
+
+priv fn sung(mut v: ui.View<Msg>, i: u64, text: str, color: ui.Color, size: f32) {
+    v.item_styled(i, text, v.style(ui.Style { color: .Some(color), font: ui.Font { line_height: size, ..ui.Font.aligned(size, BLACK, .Center) } }))
+}
+
+/// A line of timed words; a press takes the song there. A preview is cut from somewhere in the song, so its times do not fit.
+priv fn verse(s: State, mut v: ui.View<Msg>, i: u64, line: model.Verse, color: ui.Color) {
+    v.col_ix(i, ui.Box {}) { mut v =>
+        if !s.playing.preview { v.on_click(.SeekAt(line.ms)) }
+        sung(mut v, 0, if line.words.is_empty() { "♪" } else { line.words }, color, 40.0)
+    }
+}
+
+/// A microphone in a ring that fills up until the first line.
+priv fn countdown(mut v: ui.View<Msg>, look: Look, waited: f32) {
+    v.stack("intro", ui.Box { w: .Fixed { pt: RING }, h: .Fixed { pt: RING } }) { mut v =>
+        v.canvas_static("ring", ui.Size { w: RING, h: RING }) { mut c =>
+            let middle = ui.canvas.Pt.new(RING / 2.0, RING / 2.0)
+            c.arc(middle, RING / 2.0 - 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.srgb(0, 0, 0, 0.2) })
+            // From the top, clockwise.
+            c.arc(middle, RING / 2.0 - 2.0, -1.5708, -1.5708 + 6.2832 * std.num.clamp(waited, 0.0, 1.0), ui.canvas.StrokeStyle { width: 4.0, ink: look.ink })
+        }
+        v.row("mic", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => draw_icon(mut v, "i", .Mic, 24.0, look.ink) }
+    }
+}
+
+priv const RING: f32 = 88.0
+
+/// The lines around the sung one: as faint as large words can be on the lightest `tint_of` (contrast 3).
+pub const UNSUNG: f32 = 0.35
+
+priv fn lines_of(s: State, mut v: ui.View<Msg>, look: Look) {
+    if s.playing.track.is_none() { title(mut v, look, "none", look.tr("Play a song to see its lyrics."), 20.0); return }
+    let .Some(words) = s.lyrics else { title(mut v, look, "wait", look.tr("Loading lyrics…"), 20.0); return }
+    match words {
+        .Missing => title(mut v, look, "no", look.tr("No lyrics here."), 20.0)
+        .Plain(text) => {
+            let (view, most) = s.words_view()
+            slide(s, mut v, "plain", view, most, std.num.min(s.words_scroll, most), 12.0, { by, tall => .WordsBy { by, tall } }, { r => .WordsTo(r) }) { mut v =>
+                let lines = text.split("\n")
+                for i in 0..lines.len() { sung(mut v, i, if lines[i].is_empty() { " " } else { lines[i] }, look.ink, 24.0) }
+            }
+        }
+        .Timed(lines) => {
+            let fit = std.num.min(std.num.max((s.height - BAR_H - 150.0) / 112.0, 3.0).to_u64(), 5)
+            let (first, waited) = intro(lines, s.playing.at_ms)
+            if waited < 1.0 {
+                countdown(mut v, look, v.spring("waited", waited, motion.SETTLE))
+                for i in first..std.num.min(first + fit - 1, lines.len()) { verse(s, mut v, i, lines[i], look.ink.with_alpha(UNSUNG)) }
+                return
+            }
+            // The sung line stays second, so the screen follows the song.
+            let at = verse_at(lines, s.playing.at_ms)
+            let from = if at > 1 { at - 1 } else { 0 }
+            for i in from..std.num.min(from + fit, lines.len()) {
+                let tone = if i == at { look.ink } else { look.ink.with_alpha(UNSUNG) }
+                verse(s, mut v, i, lines[i], tone)
+            }
+        }
+    }
+}

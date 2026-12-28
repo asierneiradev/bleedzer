@@ -1,0 +1,92 @@
+namespace bleedzer
+
+priv fn said(out: Vec<SignInEffect>) -> Vec<str> {
+    let v: Vec<str> = []
+    for e in out {
+        match e {
+            .Take => v.push("take"),
+            .Browse => v.push("browse"),
+            .GiveBack => v.push("back"),
+            .Use(arl) => v.push("use $arl"),
+            .Fail(_) => v.push("fail"),
+        }
+    }
+    v
+}
+
+priv fn waiting(mut s: SignIn) -> Vec<str> {
+    let out: Vec<SignInEffect> = []
+    s.begin(1000, mut out)
+    s.taken(true, mut out)
+    s.opened(true, mut out)
+    said(out)
+}
+
+priv fn arrive(mut s: SignIn, url: str) -> Vec<str> {
+    let out: Vec<SignInEffect> = []
+    s.link(url, mut out)
+    said(out)
+}
+
+priv fn at_time(mut s: SignIn, now_ms: u64) -> Vec<str> {
+    let out: Vec<SignInEffect> = []
+    s.tick(now_ms, mut out)
+    said(out)
+}
+
+priv fn stop_it(mut s: SignIn) -> Vec<str> {
+    let out: Vec<SignInEffect> = []
+    s.end(mut out)
+    said(out)
+}
+
+test "the link arrives, the handler goes back and the arl is used once" {
+    let s = SignIn {}
+    assert waiting(mut s) == ["take", "browse"]
+    assert arrive(mut s, "deezer://autolog/ab12CD") == ["back", "use ab12CD"]
+    assert arrive(mut s, "deezer://autolog/ab12CD") == []
+    assert stop_it(mut s) == []
+}
+
+test "a link without a sign-in under way is ignored, and so is one that is not autolog" {
+    let s = SignIn {}
+    assert arrive(mut s, "deezer://autolog/ab12") == []
+    let _ = waiting(mut s)
+    for bad in ["deezer://track/1", "deezer://autolog/", "deezer://autolog/a b", "https://autolog/ab", "deezer://autolog/a/b"] {
+        assert arrive(mut s, bad) == []
+    }
+    assert s.pending()
+}
+
+test "cancelling and leaving give the link back once" {
+    let s = SignIn {}
+    let _ = waiting(mut s)
+    assert stop_it(mut s) == ["back"]
+    assert stop_it(mut s) == []
+    assert arrive(mut s, "deezer://autolog/ab12") == []
+}
+
+test "it times out after ten minutes, counted from the last press" {
+    let s = SignIn {}
+    let _ = waiting(mut s)
+    let again: Vec<SignInEffect> = []
+    s.begin(5000, mut again)
+    assert said(again) == ["browse"]
+    assert at_time(mut s, 604999) == []
+    assert at_time(mut s, 605000) == ["back", "fail"]
+    assert at_time(mut s, 999999) == []
+}
+
+test "no link to take means no browser, and no browser gives the link back" {
+    let s = SignIn {}
+    let out: Vec<SignInEffect> = []
+    s.begin(0, mut out)
+    s.taken(false, mut out)
+    assert said(out) == ["take", "fail"]
+    let next: Vec<SignInEffect> = []
+    s.begin(0, mut next)
+    s.taken(true, mut next)
+    s.opened(false, mut next)
+    assert said(next) == ["take", "browse", "back", "fail"]
+    assert !s.pending()
+}

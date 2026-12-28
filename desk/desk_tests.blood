@@ -1,0 +1,185 @@
+namespace desk
+
+test "a bell can be made and rung" { provide { Bell } { let b = Bell.new()
+    assert b >= 0
+    Bell.ring(b)
+    Bell.clear(b) } }
+
+/// Whether the bell rings within a second.
+fn rang(fd: i32) -> bool needs { Bell, std.sys.Clock } {
+    for _ in 0..100 {
+        if Bell.leaving(fd) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "being asked to end rings a bell, and hanging up twice does not end the program" {
+    provide { std.sys.Host, Bell } {
+        let fd = Bell.leave()
+        assert fd >= 0 && !Bell.leaving(fd)
+        for signal in ["-HUP", "-HUP", "-TERM"] {
+            // The shell's parent is this process.
+            let kill = std.sys.command("sh")
+            std.sys.arg(mut kill, "-c")
+            std.sys.arg(mut kill, "kill $signal $$PPID")
+            std.sys.Process.run(kill)?
+            assert rang(fd)
+        }
+    }
+}
+
+fn scratch() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { std.r#test.TempDir.with_prefix("desk")?.keep() }
+
+fn wipe(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+test "only https is opened" {
+    provide { System } {
+        // "true" stands in for the browser.
+        browse_with("true", "https://www.deezer.com/")?
+        for bad in ["deezer://autolog/x", "http://www.deezer.com/", "file:///etc/passwd", "https://", "https://a b", "https://a\n", "-h"] {
+            assert (try browse_with("true", bad)).is_err()
+        }
+        assert (try browse_with("/nonexistent", "https://www.deezer.com/")).is_err()
+    }
+}
+
+fn handed(path: str, arg: str) -> bool needs { System } fails { Failed } {
+    match single_at(path, arg)? {
+        .Some(other) => {
+            other.close()
+            false
+        }
+        .None => true,
+    }
+}
+
+test "a second instance hands its argument over, and a stale socket is replaced" {
+    provide { std.sys.Host, System } {
+        let dir = scratch()?
+        defer wipe(dir)
+        let path = "$dir/s"
+        std.sys.write_text(path, "left by a crash")?
+        let .Some(first) = single_at(path, "")? else { fail Failed { why: "not the first" } }
+        assert first.next().is_none()
+        assert handed(path, "deezer://autolog/abc") ?? false
+        assert handed(path, "") ?? false
+        assert first.next() == .Some("deezer://autolog/abc")
+        assert first.next() == .Some("")
+        assert first.next().is_none()
+        assert (try handed(path, "x".repeat(5000))).is_err()
+        first.close()
+        assert !std.sys.Fs.exists(path)?
+        let .Some(again) = single_at(path, "")? else { fail Failed { why: "not the first" } }
+        again.close()
+    }
+}
+
+test "the secret goes to the keyring tool on stdin, never in its arguments" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer wipe(dir)
+        let at = "$dir/"
+        // A stand-in for secret-tool.
+        std.sys.write_text("$dir/tool", "echo \"$*\" >> ${at}args\ncase $1 in store) cat > ${at}secret;; lookup) cat ${at}secret;; clear) rm ${at}secret;; esac\n")?
+        let tool = ["sh", "$dir/tool"]
+        assert lookup(tool, "bleedzer-test").is_none()
+        store(tool, "bleedzer-test", "s3cret")?
+        assert lookup(tool, "bleedzer-test") == .Some("s3cret")
+        clear(tool, "bleedzer-test")?
+        clear(tool, "bleedzer-test")?
+        assert lookup(tool, "bleedzer-test").is_none()
+        let args = std.sys.Fs.read_text("$dir/args")?
+        assert args.contains("store --label=Bleedzer application bleedzer-test kind arl")
+        assert !args.contains("s3cret")
+        assert lookup(["/nonexistent"], "bleedzer-test").is_none()
+        assert (try store(["false"], "bleedzer-test", "x")).is_err()
+    }
+}
+
+test "our line leaves the list, and only ours" {
+    let list = "[Default Applications]\nx-scheme-handler/deezer=bleedzer-login.desktop\na/b=bleedzer-login.desktop\n[Added Associations]\nx-scheme-handler/deezer=bleedzer-login.desktop;other.desktop;\n"
+    assert without_ours(list) == "[Default Applications]\na/b=bleedzer-login.desktop\n[Added Associations]\nx-scheme-handler/deezer=other.desktop;\n"
+}
+
+test "the program's path is quoted for the desktop file when it must be" {
+    assert exec_line("/opt/bleedzer")? == "/opt/bleedzer %u"
+    assert exec_line("/opt/my app/b")? == "/usr/bin/env \"/opt/my app/b\" %u"
+    assert exec_line("/a$$b\"c\\d%e")? == "/usr/bin/env \"/a\\\\$$b\\\\\"c\\\\\\\\d%%e\" %u"
+    assert (try exec_line("/a=b")).is_err()
+}
+
+fn set_default(p: Places, id: str) needs { std.sys.Process } { let _ = try xdg_mime(p, ["default", id.clone(), SCHEME]) }
+
+/// Everything xdg-mime reads and writes is inside `dir`: the person's own handler is out of reach.
+fn walled(dir: str, desktop: str) -> Places {
+    let at = "$dir/"
+    let env: Vec<str> = [
+        "PATH=/usr/bin", "HOME=${at}home", "XDG_CONFIG_HOME=${at}config", "XDG_DATA_HOME=${at}data", "XDG_STATE_HOME=${at}state",
+        "XDG_CONFIG_DIRS=${at}etc", "XDG_DATA_DIRS=${at}sys", "XDG_CURRENT_DESKTOP=$desktop",
+    ]
+    if desktop == "KDE" { env.push("KDE_SESSION_VERSION=6") }
+    Places { data: "${at}data", config: "${at}config", state: "${at}state", env: .Some(env) }
+}
+
+test "deezer:// is taken for a login and given back" {
+    provide { std.sys.Host } {
+        for desktop in ["X-Generic", "KDE"] {
+            let dir = scratch()?
+        defer wipe(dir)
+            let p = walled(dir, desktop)
+            for sub in ["home", "config", "data/applications"] { std.sys.Fs.make_dir_all("$dir/$sub")? }
+            for name in ["other", "third"] {
+                std.sys.write_text("$dir/data/applications/${name}.desktop", "[Desktop Entry]\nType=Application\nName=$name\nExec=/usr/bin/env %u\nMimeType=$SCHEME;\n")?
+            }
+
+            // There was a handler.
+            set_default(p, "other.desktop")
+            recover_in(p)?
+            give_back_in(p)?
+            assert handler(p)? == "other.desktop"
+            take_in(p, "/usr/bin/true")?
+            take_in(p, "/usr/bin/true")?
+            assert handler(p)? == OURS
+            assert std.sys.Fs.read_text(note_path(p))? == "other.desktop"
+            give_back_in(p)?
+            give_back_in(p)?
+            assert handler(p)? == "other.desktop"
+            assert !std.sys.Fs.exists(note_path(p))? && !std.sys.Fs.exists(desktop_path(p))?
+
+            // A crash left it ours; the next start recovers it.
+            take_in(p, "/usr/bin/true")?
+            recover_in(p)?
+            assert handler(p)? == "other.desktop"
+
+            // The person chose another meanwhile.
+            take_in(p, "/usr/bin/true")?
+            set_default(p, "third.desktop")
+            give_back_in(p)?
+            assert handler(p)? == "third.desktop"
+
+            // The program moved after a crash: the note is still honoured.
+            set_default(p, "other.desktop")
+            take_in(p, "/usr/bin/true")?
+            std.sys.write_text(desktop_path(p), "[Desktop Entry]\nType=Application\nExec=/gone %u\n")?
+            recover_in(p)?
+            assert handler(p)? == "other.desktop"
+
+            // A path that needs quoting is still seen as ours.
+            take_in(p, "$dir/my app")?
+            assert handler(p)? == OURS
+            give_back_in(p)?
+
+            // There was none.
+            std.sys.write_text("$dir/config/mimeapps.list", "[Default Applications]\na/b=other.desktop\n")?
+            std.sys.Fs.remove("$dir/data/applications/other.desktop")?
+            std.sys.Fs.remove("$dir/data/applications/third.desktop")?
+            take_in(p, "/usr/bin/true")?
+            assert std.sys.Fs.read_text(note_path(p))? == ""
+            give_back_in(p)?
+            assert handler(p)? == ""
+            let list = std.sys.Fs.read_text("$dir/config/mimeapps.list")?
+            assert list.contains("a/b=other.desktop") && !list.contains(OURS)
+        }
+    }
+}

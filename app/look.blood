@@ -1,0 +1,459 @@
+/// The colours, the type and the icons: those of Deezer's own player, measured on it.
+namespace bleedzer
+
+/// Slots of the fonts in `assets/fonts/`; a file that is missing leaves the system's sans in its place.
+pub const REGULAR: u8 = 16
+pub const SEMI: u8 = 17
+pub const BOLD: u8 = 18
+pub const BLACK: u8 = 19
+
+/// The font files, in `assets/fonts/` beside the folder of the program at `exe`.
+pub fn font_files(exe: str) -> Vec<(u8, str)> {
+    let parts = exe.split("/")
+    if parts.len() < 3 { return [] }
+    let root = std.text.join(parts.slice(0, parts.len() - 2), "/")
+    [
+        (REGULAR, "$root/assets/fonts/Inter-Medium.ttf"), (SEMI, "$root/assets/fonts/Inter-SemiBold.ttf"),
+        (BOLD, "$root/assets/fonts/Inter-Bold.ttf"), (BLACK, "$root/assets/fonts/InterDisplay-Black.ttf"),
+    ]
+}
+
+/// The colours of the original's theme: `accent` and what goes `on` it, and the same tone for words and icons, `ember`.
+@derive(Eq)
+pub struct Look {
+    /// Beside the colours because everything that draws has them at hand.
+    pub lang: model.Lang
+    pub light: bool
+    pub bg: ui.Color
+    /// Sidebar, player bar and cards.
+    pub surface: ui.Color
+    /// Fields, and what is chosen or under the pointer.
+    pub raised: ui.Color
+    pub line: ui.Color
+    pub ink: ui.Color
+    pub muted: ui.Color
+    /// Fills under pictures. Under words, which need more contrast, it is `deep`.
+    pub accent: ui.Color
+    pub deep: ui.Color
+    pub on: ui.Color
+    pub press: ui.Color
+    pub ember: ui.Color
+    /// Behind what is chosen among a few.
+    pub wine: ui.Color
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Blue, Lava, Magenta, Orange, Purple, Acid, Aurora, Orchid, Vanilla, Emerald, Love }
+
+pub const TONES: [Tone; 11] = [.Blue, .Lava, .Magenta, .Orange, .Purple, .Acid, .Aurora, .Orchid, .Vanilla, .Emerald, .Love]
+
+/// As it is remembered, and as it is read.
+pub fn Tone.names(t: Tone) -> (str, str) {
+    match t {
+        .Blue => ("blue", "Blue"), .Lava => ("lava", "Lava"), .Magenta => ("magenta", "Magenta"), .Orange => ("orange", "Orange"), .Purple => ("purple", "Purple")
+        .Acid => ("acid", "Acid"), .Aurora => ("aurora", "Aurora"), .Orchid => ("orchid", "Orchid"), .Vanilla => ("vanilla", "Vanilla"), .Emerald => ("emerald", "Emerald"), .Love => ("love", "Love")
+    }
+}
+
+pub fn tone_named(name: str) -> Tone {
+    for t in TONES { if t.names().0 == name { return t } }
+    .Lava
+}
+
+/// These have no light theme.
+pub fn Tone.only_dark(t: Tone) -> bool { t == .Acid || t == .Aurora || t == .Emerald }
+
+/// The two halves of its sample; most are of one colour.
+pub fn Tone.sample(t: Tone) -> (u32, u32) {
+    match t {
+        .Blue => (0x97B5FF, 0x97B5FF), .Lava => (0xFF3D3D, 0xFF3D3D), .Magenta => (0xF673FF, 0xF673FF), .Orange => (0xFF815C, 0xFF815C), .Purple => (0xAD47FF, 0xAD47FF), .Acid => (0xE6E951, 0xE6E951)
+        .Aurora => (0xFA6238, 0x140026), .Orchid => (0xC01FC2, 0xF483FC), .Vanilla => (0xDE66D7, 0xFFF7A2), .Emerald => (0xF43033, 0x002115), .Love => (0xFF70AF, 0xD1000D)
+    }
+}
+
+/// `en` in the language of the interface, and the same with its holes filled.
+pub fn Look.tr(l: Look, en: str) -> str { l.lang.tr(en) }
+pub fn Look.fill(l: Look, en: str, with: [str]) -> str { l.lang.fill(en, with) }
+
+pub fn look_of(t: Tone, light: bool, lang: model.Lang) -> Look {
+    let is_light = light && !t.only_dark()
+    // bg, surface, raised, line, muted
+    let greys: [u32; 5] = if is_light {
+        match t {
+            .Blue => [0xFFFFFF, 0xF3F3F6, 0xE0E0E3, 0xC6C6C9, 0x636366], .Magenta => [0xFFFFFF, 0xF6F2F8, 0xE3DFE5, 0xC8C5CA, 0x656267], .Purple => [0xFFFFFF, 0xF5F2F8, 0xE2DFE6, 0xC7C5CB, 0x656367]
+            .Orchid => [0xFFFFFF, 0xFFE9FF, 0xFFDCFF, 0xDFB4DA, 0x784E75], .Vanilla => [0xFFFFFF, 0xFFF7A2, 0xFFE97F, 0xE6C75D, 0x7E5E00], .Love => [0xFFFFFF, 0xFFEDF5, 0xFFDBE7, 0xFFB5C9, 0xBB0036]
+            _ => [0xFFFFFF, 0xF5F3F2, 0xE3E0E0, 0xC8C5C5, 0x666362]
+        }
+    } else {
+        match t {
+            .Blue => [0x000000, 0x131315, 0x232326, 0x37373A, 0xA09FA2], .Lava | .Orange => [0x000000, 0x151212, 0x262322, 0x3B3939, 0xA19FA4], .Magenta => [0x000000, 0x141215, 0x252226, 0x39363A, 0xA29EA4]
+            .Purple => [0x000000, 0x141216, 0x242326, 0x38373B, 0xA19FA4], .Acid => [0x10100F, 0x222220, 0x2B2B2A, 0x494948, 0xB0B0AE], .Aurora => [0x140026, 0x1F0038, 0x330055, 0x532978, 0xC0ACE1]
+            .Orchid => [0x000000, 0x1F001F, 0x2C042C, 0x482047, 0xB78CB3], .Vanilla => [0x000000, 0x190D00, 0x291900, 0x483200, 0xBE9E2E], .Emerald => [0x000E06, 0x002115, 0x003222, 0x00583F, 0x95C7B2]
+            .Love => [0x000000, 0x220000, 0x3C0000, 0x69000D, 0xFF5284]
+        }
+    }
+    // accent, pressed, for words, behind what is chosen
+    let own: [u32; 4] = if is_light {
+        match t {
+            .Blue => [0x3448FC, 0x292FE6, 0x292FE6, 0xE2EEFF], .Magenta => [0xC01FC3, 0xA40BA7, 0xA40BA7, 0xFFE1FF], .Orange => [0xDB4515, 0xB43306, 0xB43306, 0xFFDFD3], .Purple => [0xA238FF, 0x8A22DE, 0x8A22DE, 0xF9E8FF]
+            .Orchid => [0xC01FC3, 0xAC00AF, 0xAC00AF, 0xF6C5F0], .Vanilla => [0xDE66D7, 0xB13DB9, 0xB13DB9, 0xDF8ED2], .Love => [0xD1000D, 0xB60007, 0xB60007, 0xFFD8D2]
+            _ => [0xFF3D3D, 0xBE0000, 0xBE0000, 0xFFECE8]
+        }
+    } else {
+        match t {
+            .Blue => [0x97B5FF, 0x7D99DF, 0xA0BEFF, 0x233052], .Lava => [0xFF3D3D, 0xD62828, 0xFF5D56, 0x3D0C0E], .Magenta => [0xF673FF, 0xD451DD, 0xFF84FF, 0x64056A], .Orange => [0xFF815C, 0xF35C31, 0xFF9373, 0x590800]
+            .Purple => [0xAD47FF, 0x952CED, 0xBB73FF, 0x4C0081], .Acid => [0xE6E951, 0xBFC10D, 0xEAED76, 0x525100], .Aurora => [0xFA6238, 0xDB4B21, 0xFF764E, 0x72230C], .Orchid => [0xF383FB, 0xDD5AE6, 0xFB91FF, 0x55005C]
+            .Vanilla => [0xFF2BAB, 0xDF008E, 0xFF64BC, 0x5A0035], .Emerald => [0xFF3F4C, 0xE71D28, 0xFF6D76, 0x830002], .Love => [0xFF70AF, 0xFF4E9E, 0xFF8FBF, 0x5E002D]
+        }
+    }
+    let on_dark = !is_light && t != .Lava && t != .Purple && t != .Vanilla && t != .Emerald
+    Look {
+        lang, light: is_light, bg: ui.Color.from_rgb(greys[0], 1.0), surface: ui.Color.from_rgb(greys[1], 1.0), raised: ui.Color.from_rgb(greys[2], 1.0), line: ui.Color.from_rgb(greys[3], 1.0), muted: ui.Color.from_rgb(greys[4], 1.0), ink: if is_light { black() } else { white() }
+        accent: ui.Color.from_rgb(own[0], 1.0), deep: ui.Color.from_rgb(if on_dark { own[0] } else { own[1] }, 1.0), press: ui.Color.from_rgb(own[1], 1.0), ember: ui.Color.from_rgb(own[2], 1.0), wine: ui.Color.from_rgb(own[3], 1.0), on: if on_dark { black() } else { white() }
+    }
+}
+
+/// Over pictures, in any theme.
+pub fn white() -> ui.Color { ui.Color.srgb(255, 255, 255, 1.0) }
+pub fn black() -> ui.Color { ui.Color.srgb(0, 0, 0, 1.0) }
+/// Over the page while something floats on it.
+pub fn shade() -> ui.Color { ui.Color.srgb(0, 0, 0, 0.7) }
+
+pub fn text_style(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+/// A clickable box: tinted under the pointer, and ringed when the keyboard is on it.
+pub fn hit_style(look: Look, rest: Option<ui.Color>, radius: f32) -> ui.Style {
+    ui.Style {
+        radius
+        bg: rest
+        hover_bg: .Some(look.raised)
+        pressed_bg: .Some(look.raised)
+        border_w: 2.0
+        border: .Some(ui.Color.clear())
+        pressed_border: .Some(look.ember)
+    }
+}
+
+pub fn red_style(look: Look, radius: f32) -> ui.Style {
+    ui.Style { hover_bg: .Some(look.ember), pressed_bg: .Some(look.press), pressed_border: .Some(look.ink), ..hit_style(look, .Some(look.accent), radius) }
+}
+
+/// The same under words. White ones lose contrast on a lighter red, so that darkens under the pointer.
+priv fn deep_style(look: Look, radius: f32) -> ui.Style {
+    let over = if look.on == black() { look.ember } else { ui.Color.mix_srgb(look.deep, black(), 0.15) }
+    ui.Style { bg: .Some(look.deep), hover_bg: .Some(over), pressed_bg: .Some(over), ..red_style(look, radius) }
+}
+
+pub fn say(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, size: f32) {
+    let st = text_style(mut v, color, size, REGULAR)
+    v.text(key, text, st)
+}
+
+/// One line, cut with an ellipsis where it does not fit.
+pub fn one(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, size: f32) { one_in(mut v, key, text, color, size, REGULAR) }
+
+pub fn one_in(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, size: f32, face: u8) {
+    let st = text_style(mut v, color, size, face)
+    v.text_box(key, text, .Fill, .Fixed { pt: size * 1.4 }, st)
+}
+
+pub fn title(mut v: ui.View<Msg>, look: Look, key: str, text: str, size: f32) {
+    let st = text_style(mut v, look.ink, size, BOLD)
+    v.text(key, text, st)
+}
+
+/// The name of a page.
+pub fn headline(mut v: ui.View<Msg>, look: Look, key: str, text: str) { one_in(mut v, key, text, look.ink, 48.0, BLACK) }
+
+/// A button with words: filled red, or only outlined.
+pub fn word_button(mut v: ui.View<Msg>, look: Look, key: str, label: str, main: bool, move msg: Msg) {
+    let base = if main { deep_style(look, 12.0) } else { ui.Style { border: .Some(look.line), border_w: 1.0, ..hit_style(look, .Some(look.bg), 12.0) } }
+    let st = v.style(ui.Style { color: .Some(if main { look.on } else { look.ink }), font: ui.Font.sized(13.0, SEMI), pad: ui.Insets.xy(16.0, 7.0), ..base })
+    v.button_styled(key, label, st, msg)
+}
+
+/// A word or a letter in a small filled box.
+pub fn badge(mut v: ui.View<Msg>, look: Look, key: str, text: str, fill: ui.Color) {
+    let box = v.style(ui.Style { bg: .Some(fill), radius: 3.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, style: box, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+        let st = text_style(mut v, look.bg, 10.0, BOLD)
+        v.text("t", text, st)
+    }
+}
+
+/// One of a few words to choose from.
+pub fn chip(mut v: ui.View<Msg>, look: Look, key: str, label: str, here: bool, move msg: Msg) {
+    let base = ui.Style { border_w: 1.0, border: .Some(if here { look.ember } else { look.line }), ..hit_style(look, .Some(if here { look.wine } else { look.bg }), 13.0) }
+    let st = v.style(ui.Style { color: .Some(if here { look.ink } else { look.muted }), font: ui.Font.sized(14.0, SEMI), pad: ui.Insets.xy(8.0, 3.0), ..base })
+    v.button_styled(key, label, st, msg)
+}
+
+/// A button with a picture and words, outlined.
+pub fn pill(mut v: ui.View<Msg>, look: Look, key: str, label: str, icon: Icon, main: bool, move msg: Msg) {
+    let base = if main { deep_style(look, 17.0) } else { ui.Style { border: .Some(look.line), border_w: 1.0, ..hit_style(look, .Some(look.bg), 12.0) } }
+    let st = v.style(base)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0, style: st, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        draw_icon(mut v, "i", icon, 17.0, if main { look.on } else { look.ink })
+        let words = text_style(mut v, if main { look.on } else { look.ink }, 13.0, SEMI)
+        v.text("t", label, words)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Icon { Play, Pause, Next, Previous, Shuffle, Repeat, RepeatOne, Heart, HeartFull, Search, Home, Flow, Album, Artist, Queue, Words, Volume, Plus, Back, Close, Grid, Then, Clock, Mic, Compass, Podcast, Fold, Dots, Down, Right, Stack, Sliders, Check, Gear, HomeFull, GridFull, AlbumFull, ArtistFull, PodcastFull, Bell, Pin, Unpin, Muted, Grip, Link, Trash }
+
+/// Names what was just closed, `key`, once the pointer rests on it. Only the nearest `on_input` hears the wheel, so it is handed on: `Roll`.
+pub fn hint(mut v: ui.View<Msg>, key: str, label: str) {
+    let id = v.scope_id().child(key)
+    v.on_input { move ev =>
+        match ev.kind {
+            .Move => .Send(.Hint(Tip { id, label: label.clone(), x: ev.rect.x, y: ev.rect.y, w: ev.rect.w, h: ev.rect.h })),
+            .Wheel { dy, .. } => .Send(.Roll { by: dy, x: ev.rect.x, y: ev.rect.y }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// A square button that is only a picture, named by `label` for screen readers and under the pointer.
+pub fn icon_button(mut v: ui.View<Msg>, look: Look, key: str, label: str, icon: Icon, color: ui.Color, move msg: Msg) {
+    icon_box(mut v, look, key, label, icon, 32.0, 18.0, color, msg)
+    hint(mut v, key, label)
+}
+
+pub fn icon_box(mut v: ui.View<Msg>, look: Look, key: str, label: str, icon: Icon, side: f32, size: f32, color: ui.Color, move msg: Msg) {
+    let st = v.style(hit_style(look, .None, side / 2.0))
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe_click_label(label)
+        draw_icon(mut v, "i", icon, size, color)
+    }
+}
+
+/// The round red button that plays.
+pub fn play_button(mut v: ui.View<Msg>, look: Look, key: str, side: f32, on: bool, move msg: Msg) {
+    let st = v.style(red_style(look, side / 2.0))
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe_click_label(look.tr(if on { "Pause" } else { "Play" }))
+        draw_icon(mut v, "i", if on { .Pause } else { .Play }, side * 0.5, look.on)
+    }
+    hint(mut v, key, look.tr(if on { "Pause" } else { "Play" }))
+}
+
+pub fn draw_icon(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => paint_icon(mut c, icon, size / 20.0, color) }
+}
+
+@derive(Copy)
+priv struct Pen { k: f32, color: ui.Color }
+
+priv fn stroke(mut c: ui.canvas.Ctx, p: Pen, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let st = ui.canvas.StrokeStyle { width: 1.4 * p.k, ink: p.color, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(x0 * p.k, y0 * p.k), ui.canvas.Pt.new(x1 * p.k, y1 * p.k), st)
+}
+
+priv fn solid(mut c: ui.canvas.Ctx, p: Pen, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) {
+    c.tri_solid(ui.canvas.Pt.new(x0 * p.k, y0 * p.k), ui.canvas.Pt.new(x1 * p.k, y1 * p.k), ui.canvas.Pt.new(x2 * p.k, y2 * p.k), p.color, 0)
+}
+
+priv fn box(mut c: ui.canvas.Ctx, p: Pen, x0: f32, y0: f32, x1: f32, y1: f32) {
+    solid(mut c, p, x0, y0, x1, y0, x1, y1)
+    solid(mut c, p, x0, y0, x1, y1, x0, y1)
+}
+
+priv fn circle(mut c: ui.canvas.Ctx, p: Pen, x: f32, y: f32, r: f32) {
+    let st = ui.canvas.StrokeStyle { width: 1.4 * p.k, ink: p.color, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(x * p.k, y * p.k), r * p.k, 0.0, 6.2832, st)
+}
+
+/// A point of a cubic curve along one axis.
+priv fn along(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+}
+
+priv fn disc(mut c: ui.canvas.Ctx, p: Pen, x: f32, y: f32, r: f32) {
+    // A stroke as wide as the disc, that goes nowhere: its round ends are the disc.
+    capsule(mut c, p, r * 2.0, x, y, x + 0.01, y)
+}
+
+priv fn capsule(mut c: ui.canvas.Ctx, p: Pen, w: f32, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let st = ui.canvas.StrokeStyle { width: w * p.k, ink: p.color, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(x0 * p.k, y0 * p.k), ui.canvas.Pt.new(x1 * p.k, y1 * p.k), st)
+}
+
+priv fn heart(mut c: ui.canvas.Ctx, p: Pen, full: bool) {
+    // The left half, from the tip up; the right one mirrors it.
+    let curves: [((f32, f32), (f32, f32), (f32, f32), (f32, f32)); 3] = [
+        ((10.0, 17.3), (6.0, 14.3), (2.2, 11.2), (2.2, 7.3)), ((2.2, 7.3), (2.2, 4.9), (4.0, 3.2), (6.2, 3.2)), ((6.2, 3.2), (7.8, 3.2), (9.2, 4.1), (10.0, 5.5)),
+    ]
+    let (a, b): (f32, f32) = (10.0, 17.3)
+    for i in 0..24 {
+        let (p0, p1, p2, p3) = curves[i / 8]
+        let t = (i % 8 + 1).to_f32() / 8.0
+        let x = along(p0.0, p1.0, p2.0, p3.0, t)
+        let y = along(p0.1, p1.1, p2.1, p3.1, t)
+        stroke(mut c, p, a, b, x, y)
+        stroke(mut c, p, 20.0 - a, b, 20.0 - x, y)
+        if full {
+            solid(mut c, p, 10.0, 8.5, a, b, x, y)
+            solid(mut c, p, 10.0, 8.5, 20.0 - a, b, 20.0 - x, y)
+        }
+        a = x
+        b = y
+    }
+}
+
+priv fn paint_icon(mut c: ui.canvas.Ctx, icon: Icon, k: f32, color: ui.Color) {
+    let p = Pen { k, color }
+    match icon {
+        .Pin | .Unpin => {
+            let (fat, thin): (f32, f32) = if icon == .Pin { (6.5, 3.0) } else { (1.4, 1.6) }
+            capsule(mut c, p, thin, 11.0, 2.5, 17.5, 9.0)
+            capsule(mut c, p, fat, 13.5, 6.5, 9.5, 10.5)
+            capsule(mut c, p, thin, 5.5, 8.0, 12.0, 14.5)
+            stroke(mut c, p, 8.5, 11.5, 3.0, 17.0)
+            if icon == .Unpin { stroke(mut c, p, 13.5, 14.0, 17.5, 18.0); stroke(mut c, p, 17.5, 14.0, 13.5, 18.0) }
+        }
+        .Bell => {
+            // The left half, from the foot up; the right one mirrors it. Then the foot and the clapper.
+            let sides: [((f32, f32), (f32, f32), (f32, f32), (f32, f32)); 2] = [((3.8, 14.0), (3.8, 14.0), (4.5, 9.7), (6.0, 6.8)), ((6.0, 6.8), (7.4, 3.8), (8.7, 3.8), (10.0, 3.8))]
+            let (a, b): (f32, f32) = (3.8, 14.0)
+            for i in 0..12 {
+                let (p0, p1, p2, p3) = sides[i / 6]
+                let t = (i % 6 + 1).to_f32() / 6.0
+                let x = along(p0.0, p1.0, p2.0, p3.0, t)
+                let y = along(p0.1, p1.1, p2.1, p3.1, t)
+                stroke(mut c, p, a, b, x, y)
+                stroke(mut c, p, 20.0 - a, b, 20.0 - x, y)
+                a = x
+                b = y
+            }
+            stroke(mut c, p, 3.8, 14.0, 16.2, 14.0)
+            stroke(mut c, p, 7.8, 14.0, 8.4, 15.8); stroke(mut c, p, 8.4, 15.8, 10.0, 16.4); stroke(mut c, p, 10.0, 16.4, 11.6, 15.8); stroke(mut c, p, 11.6, 15.8, 12.2, 14.0)
+        }
+        .Play => solid(mut c, p, 5.0, 3.0, 17.0, 10.0, 5.0, 17.0)
+        .Pause => { box(mut c, p, 5.0, 3.5, 8.5, 16.5); box(mut c, p, 11.5, 3.5, 15.0, 16.5) }
+        .Next => { solid(mut c, p, 3.0, 4.0, 13.0, 10.0, 3.0, 16.0); box(mut c, p, 14.0, 4.0, 16.5, 16.0) }
+        .Previous => { solid(mut c, p, 17.0, 4.0, 7.0, 10.0, 17.0, 16.0); box(mut c, p, 3.5, 4.0, 6.0, 16.0) }
+        .Shuffle => {
+            stroke(mut c, p, 2.0, 6.0, 6.0, 6.0); stroke(mut c, p, 6.0, 6.0, 13.0, 14.0); stroke(mut c, p, 13.0, 14.0, 17.0, 14.0)
+            stroke(mut c, p, 2.0, 14.0, 6.0, 14.0); stroke(mut c, p, 6.0, 14.0, 13.0, 6.0); stroke(mut c, p, 13.0, 6.0, 17.0, 6.0)
+            stroke(mut c, p, 15.0, 3.5, 18.0, 6.0); stroke(mut c, p, 18.0, 6.0, 15.0, 8.5)
+            stroke(mut c, p, 15.0, 11.5, 18.0, 14.0); stroke(mut c, p, 18.0, 14.0, 15.0, 16.5)
+        }
+        .Repeat | .RepeatOne => {
+            stroke(mut c, p, 3.0, 10.0, 3.0, 7.0); stroke(mut c, p, 3.0, 7.0, 5.0, 5.0); stroke(mut c, p, 5.0, 5.0, 16.0, 5.0)
+            stroke(mut c, p, 13.5, 2.5, 16.0, 5.0); stroke(mut c, p, 16.0, 5.0, 13.5, 7.5)
+            stroke(mut c, p, 17.0, 10.0, 17.0, 13.0); stroke(mut c, p, 17.0, 13.0, 15.0, 15.0); stroke(mut c, p, 15.0, 15.0, 4.0, 15.0)
+            stroke(mut c, p, 6.5, 12.5, 4.0, 15.0); stroke(mut c, p, 4.0, 15.0, 6.5, 17.5)
+            if icon == .RepeatOne { stroke(mut c, p, 8.8, 9.0, 10.4, 8.0); stroke(mut c, p, 10.4, 8.0, 10.4, 12.5) }
+        }
+        .Heart => heart(mut c, p, false)
+        .HeartFull => heart(mut c, p, true)
+        .Search => { circle(mut c, p, 8.5, 8.5, 5.5); stroke(mut c, p, 12.7, 12.7, 17.0, 17.0) }
+        .Home => {
+            stroke(mut c, p, 3.0, 9.0, 10.0, 3.0); stroke(mut c, p, 10.0, 3.0, 17.0, 9.0)
+            stroke(mut c, p, 5.0, 8.0, 5.0, 16.5); stroke(mut c, p, 5.0, 16.5, 15.0, 16.5); stroke(mut c, p, 15.0, 16.5, 15.0, 8.0)
+        }
+        .Flow => {
+            stroke(mut c, p, 2.5, 8.0, 2.5, 12.0); stroke(mut c, p, 6.2, 4.5, 6.2, 15.5); stroke(mut c, p, 10.0, 7.0, 10.0, 13.0)
+            stroke(mut c, p, 13.8, 3.0, 13.8, 17.0); stroke(mut c, p, 17.5, 8.0, 17.5, 12.0)
+        }
+        .Album => { circle(mut c, p, 10.0, 10.0, 7.5); circle(mut c, p, 10.0, 10.0, 1.8) }
+        .Artist => {
+            circle(mut c, p, 10.0, 6.5, 3.5)
+            stroke(mut c, p, 3.5, 17.0, 5.0, 13.5); stroke(mut c, p, 5.0, 13.5, 10.0, 12.0)
+            stroke(mut c, p, 10.0, 12.0, 15.0, 13.5); stroke(mut c, p, 15.0, 13.5, 16.5, 17.0)
+        }
+        .Queue => {
+            stroke(mut c, p, 3.0, 5.0, 17.0, 5.0); stroke(mut c, p, 3.0, 10.0, 11.0, 10.0); stroke(mut c, p, 3.0, 15.0, 11.0, 15.0)
+            solid(mut c, p, 13.5, 9.0, 18.5, 12.5, 13.5, 16.0)
+        }
+        .Words => {
+            stroke(mut c, p, 3.0, 4.0, 17.0, 4.0); stroke(mut c, p, 3.0, 8.0, 13.0, 8.0)
+            stroke(mut c, p, 3.0, 12.0, 17.0, 12.0); stroke(mut c, p, 3.0, 16.0, 10.0, 16.0)
+        }
+        .Muted => {
+            box(mut c, p, 2.5, 7.5, 6.0, 12.5); solid(mut c, p, 5.0, 7.5, 11.0, 3.0, 11.0, 17.0); solid(mut c, p, 5.0, 7.5, 11.0, 17.0, 5.0, 12.5)
+            stroke(mut c, p, 13.5, 7.8, 17.9, 12.2); stroke(mut c, p, 17.9, 7.8, 13.5, 12.2)
+        }
+        .Grip => for y in 0..3 { disc(mut c, p, 7.0, 4.5 + y.to_f32() * 5.5, 1.5); disc(mut c, p, 13.0, 4.5 + y.to_f32() * 5.5, 1.5) }
+        .Link => {
+            // Two halves of a chain, and what joins them.
+            stroke(mut c, p, 8.5, 6.0, 5.5, 6.0); stroke(mut c, p, 5.5, 6.0, 2.5, 8.2); stroke(mut c, p, 2.5, 8.2, 2.5, 11.8); stroke(mut c, p, 2.5, 11.8, 5.5, 14.0); stroke(mut c, p, 5.5, 14.0, 8.5, 14.0)
+            stroke(mut c, p, 11.5, 6.0, 14.5, 6.0); stroke(mut c, p, 14.5, 6.0, 17.5, 8.2); stroke(mut c, p, 17.5, 8.2, 17.5, 11.8); stroke(mut c, p, 17.5, 11.8, 14.5, 14.0); stroke(mut c, p, 14.5, 14.0, 11.5, 14.0)
+            stroke(mut c, p, 6.8, 10.0, 13.2, 10.0)
+        }
+        .Trash => {
+            stroke(mut c, p, 3.5, 5.5, 16.5, 5.5); stroke(mut c, p, 7.5, 5.5, 8.0, 3.0); stroke(mut c, p, 8.0, 3.0, 12.0, 3.0); stroke(mut c, p, 12.0, 3.0, 12.5, 5.5)
+            stroke(mut c, p, 5.0, 5.5, 5.8, 17.0); stroke(mut c, p, 5.8, 17.0, 14.2, 17.0); stroke(mut c, p, 14.2, 17.0, 15.0, 5.5)
+            stroke(mut c, p, 8.3, 8.5, 8.6, 14.0); stroke(mut c, p, 11.7, 8.5, 11.4, 14.0)
+        }
+        .Volume => {
+            box(mut c, p, 2.5, 7.5, 6.0, 12.5); solid(mut c, p, 5.0, 7.5, 11.0, 3.0, 11.0, 17.0); solid(mut c, p, 5.0, 7.5, 11.0, 17.0, 5.0, 12.5)
+            stroke(mut c, p, 13.5, 7.0, 15.0, 10.0); stroke(mut c, p, 15.0, 10.0, 13.5, 13.0)
+        }
+        .Plus => { stroke(mut c, p, 10.0, 4.0, 10.0, 16.0); stroke(mut c, p, 4.0, 10.0, 16.0, 10.0) }
+        .Then => { stroke(mut c, p, 3.0, 5.0, 14.0, 5.0); stroke(mut c, p, 3.0, 10.0, 9.0, 10.0); stroke(mut c, p, 3.0, 15.0, 9.0, 15.0); stroke(mut c, p, 14.0, 9.0, 14.0, 17.0); stroke(mut c, p, 11.0, 14.0, 14.0, 17.0); stroke(mut c, p, 17.0, 14.0, 14.0, 17.0) }
+        .Back => { stroke(mut c, p, 12.0, 4.0, 6.0, 10.0); stroke(mut c, p, 6.0, 10.0, 12.0, 16.0) }
+        .Close => { stroke(mut c, p, 5.0, 5.0, 15.0, 15.0); stroke(mut c, p, 15.0, 5.0, 5.0, 15.0) }
+        .Grid => {
+            stroke(mut c, p, 4.5, 3.0, 15.5, 3.0); stroke(mut c, p, 15.5, 3.0, 17.0, 4.5); stroke(mut c, p, 17.0, 4.5, 17.0, 15.5); stroke(mut c, p, 17.0, 15.5, 15.5, 17.0)
+            stroke(mut c, p, 15.5, 17.0, 4.5, 17.0); stroke(mut c, p, 4.5, 17.0, 3.0, 15.5); stroke(mut c, p, 3.0, 15.5, 3.0, 4.5); stroke(mut c, p, 3.0, 4.5, 4.5, 3.0)
+            stroke(mut c, p, 10.0, 3.0, 10.0, 17.0); stroke(mut c, p, 3.0, 10.0, 17.0, 10.0)
+        }
+        .Compass => {
+            circle(mut c, p, 10.0, 10.0, 7.5)
+            stroke(mut c, p, 13.2, 6.8, 11.4, 11.4); stroke(mut c, p, 11.4, 11.4, 6.8, 13.2); stroke(mut c, p, 6.8, 13.2, 8.6, 8.6); stroke(mut c, p, 8.6, 8.6, 13.2, 6.8)
+        }
+        .Podcast | .PodcastFull => {
+            if icon == .PodcastFull {
+                capsule(mut c, p, 6.6, 10.0, 5.8, 10.0, 9.0)
+            } else {
+                stroke(mut c, p, 7.0, 5.5, 7.0, 9.5); stroke(mut c, p, 13.0, 5.5, 13.0, 9.5)
+                c.arc(ui.canvas.Pt.new(10.0 * k, 5.5 * k), 3.0 * k, 3.1416, 6.2832, ui.canvas.StrokeStyle { width: 1.4 * k, ink: color, caps: ui.CAP_ROUND })
+                c.arc(ui.canvas.Pt.new(10.0 * k, 9.5 * k), 3.0 * k, 0.0, 3.1416, ui.canvas.StrokeStyle { width: 1.4 * k, ink: color, caps: ui.CAP_ROUND })
+            }
+            c.arc(ui.canvas.Pt.new(10.0 * k, 9.3 * k), 5.8 * k, 0.0, 3.1416, ui.canvas.StrokeStyle { width: 1.4 * k, ink: color, caps: ui.CAP_ROUND })
+            stroke(mut c, p, 10.0, 15.1, 10.0, 17.8); stroke(mut c, p, 7.0, 17.8, 13.0, 17.8)
+        }
+        .Fold => {
+            stroke(mut c, p, 4.0, 3.0, 16.0, 3.0); stroke(mut c, p, 17.0, 4.0, 17.0, 16.0); stroke(mut c, p, 16.0, 17.0, 4.0, 17.0); stroke(mut c, p, 3.0, 16.0, 3.0, 4.0)
+            stroke(mut c, p, 4.0, 3.0, 3.0, 4.0); stroke(mut c, p, 16.0, 3.0, 17.0, 4.0); stroke(mut c, p, 17.0, 16.0, 16.0, 17.0); stroke(mut c, p, 4.0, 17.0, 3.0, 16.0)
+            stroke(mut c, p, 7.0, 3.0, 7.0, 17.0); stroke(mut c, p, 13.2, 7.5, 10.7, 10.0); stroke(mut c, p, 10.7, 10.0, 13.2, 12.5)
+        }
+        .Dots => { disc(mut c, p, 4.0, 10.0, 1.5); disc(mut c, p, 10.0, 10.0, 1.5); disc(mut c, p, 16.0, 10.0, 1.5) }
+        .Down => { stroke(mut c, p, 3.0, 7.0, 10.0, 13.5); stroke(mut c, p, 10.0, 13.5, 17.0, 7.0) }
+        .Right => { stroke(mut c, p, 8.0, 4.0, 14.0, 10.0); stroke(mut c, p, 14.0, 10.0, 8.0, 16.0) }
+        .Stack => {
+            stroke(mut c, p, 2.5, 3.8, 17.5, 3.8); stroke(mut c, p, 17.5, 3.8, 17.5, 7.6); stroke(mut c, p, 17.5, 7.6, 2.5, 7.6); stroke(mut c, p, 2.5, 7.6, 2.5, 3.8)
+            stroke(mut c, p, 2.5, 11.8, 17.5, 11.8); stroke(mut c, p, 2.5, 15.8, 17.5, 15.8)
+        }
+        .Sliders => {
+            circle(mut c, p, 5.0, 5.0, 2.0); stroke(mut c, p, 7.0, 5.0, 18.0, 5.0)
+            circle(mut c, p, 15.0, 10.0, 2.0); stroke(mut c, p, 2.5, 10.0, 13.0, 10.0)
+            circle(mut c, p, 5.0, 15.0, 2.0); stroke(mut c, p, 7.0, 15.0, 18.0, 15.0)
+        }
+        .Gear => {
+            circle(mut c, p, 10.0, 10.0, 2.6); circle(mut c, p, 10.0, 10.0, 5.6)
+            let teeth: [(f32, f32); 8] = [(1.0, 0.0), (0.707, 0.707), (0.0, 1.0), (-0.707, 0.707), (-1.0, 0.0), (-0.707, -0.707), (0.0, -1.0), (0.707, -0.707)]
+            for (x, y) in teeth {
+                capsule(mut c, p, 2.4, 10.0 + x * 6.4, 10.0 + y * 6.4, 10.0 + x * 7.4, 10.0 + y * 7.4)
+            }
+        }
+        .Check => { stroke(mut c, p, 4.0, 10.5, 8.0, 14.5); stroke(mut c, p, 8.0, 14.5, 16.0, 5.5) }
+        .HomeFull => { solid(mut c, p, 2.2, 9.6, 10.0, 2.6, 17.8, 9.6); box(mut c, p, 4.4, 8.0, 15.6, 17.0) }
+        .GridFull => { box(mut c, p, 2.6, 2.6, 9.3, 9.3); box(mut c, p, 10.7, 2.6, 17.4, 9.3); box(mut c, p, 2.6, 10.7, 9.3, 17.4); box(mut c, p, 10.7, 10.7, 17.4, 17.4) }
+        .AlbumFull => c.arc(ui.canvas.Pt.new(10.0 * k, 10.0 * k), 5.3 * k, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 5.8 * k, ink: color, caps: 0 })
+        .ArtistFull => { disc(mut c, p, 10.0, 6.4, 4.0); capsule(mut c, p, 5.2, 6.2, 15.2, 13.8, 15.2) }
+        .Clock => { circle(mut c, p, 10.0, 10.0, 7.5); stroke(mut c, p, 10.0, 5.5, 10.0, 10.0); stroke(mut c, p, 10.0, 10.0, 13.0, 11.8) }
+        .Mic => {
+            circle(mut c, p, 13.2, 6.8, 3.8)
+            stroke(mut c, p, 9.7, 5.8, 3.0, 14.8); stroke(mut c, p, 3.0, 14.8, 5.2, 17.0); stroke(mut c, p, 5.2, 17.0, 14.2, 10.3)
+        }
+    }
+}

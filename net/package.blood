@@ -1,0 +1,12 @@
+/// HTTPS through libcurl.
+Package {
+    name: "net"
+    ffi: Ffi {
+        symbols: ["bn_*"]
+        linux: Link {
+            c_sources: ["net.c"]
+            c_flags: ["-std=c17", "-O2", "-Wall", "-Wextra"]
+            libs: ["curl"]
+        }
+    }
+}

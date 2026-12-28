@@ -1,0 +1,195 @@
+/// The loop: the window on one side, the channels and the desktop on the other.
+namespace bleedzer
+
+/// The graphics host holds 256 pictures.
+priv const PICTURES: u64 = 200
+
+/// The host's event for a new size, in sixteenths of a point.
+priv const RESIZED: u64 = 2
+
+/// The smallest window, in points: the same on screen at any scale, down to what the pages need.
+priv fn least(zoom: f32) -> ui.app.Size {
+    let k = std.num.max(zoom, 1.0)
+    ui.app.Size { w: std.num.max((960.0 / k).ceil(), 800.0), h: std.num.max((620.0 / k).ceil(), 512.0) }
+}
+
+/// Sends out what `on` asked for and asks for the pictures that are missing.
+priv fn carry_out(mut s: State, lines: Lines) -> bool {
+    let did = false
+    while !s.out.is_empty() {
+        let batch = std.mem.replace(mut s.out, [])
+        for o in move batch {
+            did = true
+            match move o {
+                .Ask(a) => { let _ = lines.ask.send(move a) }
+                .Deck(d) => { let _ = lines.deck.send(move d) }
+            }
+        }
+    }
+    let wanted = s.wanted()
+    for w in move wanted {
+        did = true
+        s.images.insert(cover_key(w.url, w.size), ui.ImageId.none())
+        let _ = lines.wants.send(move w)
+    }
+    did
+}
+
+priv fn receive(mut s: State, lines: Lines, mut painted: Vec<Painted>) -> bool {
+    let did = false
+    while lines.news.try_recv() is .Ok(n) { s.hear(move n); did = true }
+    while lines.told.try_recv() is .Ok(t) { s.told(move t); did = true }
+    while lines.painted.try_recv() is .Ok(p) { painted.push(move p); did = true }
+    did
+}
+
+/// What day it is here, for what is said of the past.
+priv fn State.look_at_clock(mut s: State) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    // Without a zone, UTC will do.
+    s.zone = std.sys.Clock.zone_offset(now) catch { std.sys.IoError => 0 }
+    s.today = (now.ns / 1_000_000_000 + s.zone) / 86400
+}
+
+/// The menu of the tray, a line each.
+priv fn State.tray_words(s: State) -> str {
+    let love = if s.lovable() is .Some(t) { s.look.tr(if t.loved { "Remove from favorites" } else { "Add to favorites" }) } else { "" }
+    let mute = s.look.tr(if s.playing.volume > 0.0 { "Mute" } else { "Unmute" })
+    "${s.look.tr("Hide Bleedzer\nShow Bleedzer\nPause\nPlay\nNext\nPrevious\nQuit")}\n$love\n${s.look.tr("Volume up")}\n${s.look.tr("Volume down")}\n$mute"
+}
+
+/// Whether `p` came back empty: its key stays, so that it is not asked for on every frame, until the page changes.
+fn State.miss(mut s: State, p: Painted) -> bool {
+    if !p.rgba.is_empty() { return false }
+    s.missed.push(cover_key(p.url, p.size))
+    true
+}
+
+priv fn saved(set: Settings) -> bool needs { std.sys.Env, std.sys.Fs } {
+    try { set.save()?; true } catch { std.sys.IoError => false }
+}
+
+/// Shows the window until it is closed. `0` closed, `2` it could not be opened.
+pub fn window_loop(mut s: State, lines: Lines) -> u8 needs { ui.WindowHost, desk.Bell, desk.Dbus, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    if (try std.sys.Process.self_path()) is .Ok(exe) {
+        for f in font_files(exe) { r.font(f.0, f.1) }
+    }
+    let painted: Vec<Painted> = []
+    let kept: Vec<str> = []
+    let oldest: u64 = 0
+    // 0 until the scale is first set: the remembered size already counts with it.
+    let zoom: f32 = 0.0
+    let tray: Option<desk.Tray> = try desk.Tray.open()
+    defer { if move tray is .Some(t) { t.close() } }
+    let tray_fd: i32 = -1
+    if tray is .Some(t) { tray_fd = t.fd(); s.tray = t.there() }
+    // Without the icon there would be no way back to a hidden window.
+    if !s.tray { s.hidden = false }
+    s.look_at_clock()
+    s.refilter()
+    let _ = carry_out(mut s, lines)
+    let leave = desk.Bell.leave()
+    let pointer = std.sync.Atomic.new(ui.PointerCursor.Default.raw())
+    let host: u64 = 0
+    while r.next(
+        mut s,
+        |s, mut sh| {
+            let spec = ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: s.width, h: s.height }, min: .Some(least(s.zoom)), close: if s.tray && s.close_to_tray { .Hide } else { .Close }, visible: !s.hidden }
+                theme: if s.look.light { .Light } else { .Dark }
+            }
+            sh.window_with(ui.app.MAIN, "Bleedzer", spec)
+            if s.tray && s.close_to_tray { sh.on_close(.Hide) }
+            sh.fd(lines.bell, .Nothing)
+            if leave >= 0 { sh.fd(leave, .Nothing) }
+            if tray_fd >= 0 { sh.fd(tray_fd, .Nothing) }
+            if !s.toast.is_empty() { sh.every("tick", std.time.millis(1000), .Tick) }
+        },
+        |_, s, mut v| {
+            // Set here and not after the turn: the loop may sleep before that, with the old pointer on screen.
+            let c = draw_all(s, mut v).raw()
+            if host != 0 && c != pointer.load(.Relaxed) && ui.WindowHost.set_cursor(host, c) == 1 { pointer.store(c, .Relaxed) }
+        },
+        on,
+    ) {
+        host = r.window_handle(ui.app.MAIN)
+        if r.open_error_count() > 0 { return 2 }
+        desk.Bell.clear(lines.bell)
+        if leave >= 0 && desk.Bell.leaving(leave) { r.request_quit(); continue }
+        s.look_at_clock()
+        let changed = receive(mut s, lines, mut painted)
+        if tray is .Some(t) {
+            while t.next() is .Some(o) {
+                changed = true
+                if o == .Quit { r.request_quit(); continue }
+                on(mut s, .Tray(o), mut ui.Cmds.new())
+            }
+            s.tray = t.there()
+            if s.hidden && !s.tray { s.hidden = false; changed = true }
+            t.show(desk.TrayState { title: if s.playing.track is .Some(x) { "${x.title} — ${x.by()}" } else { "" }, playing: s.playing.on, shown: !s.hidden, words: s.tray_words() })
+        }
+        if r.window(ui.app.MAIN) is .Some(info) {
+            if !s.hidden && info.w > 0.0 && (info.w != s.width || info.h != s.height) {
+                s.width = info.w
+                s.height = info.h
+                changed = true
+            }
+        }
+        if zoom != s.zoom {
+            // Alone, a new scale keeps the points and grows the window; the points change instead.
+            if zoom > 0.0 {
+                let (min, k) = (least(s.zoom), zoom / s.zoom)
+                s.width = std.num.max((s.width * k).round(), min.w)
+                s.height = std.num.max((s.height * k).round(), min.h)
+            }
+            let first = zoom == 0.0
+            zoom = s.zoom
+            let (w, h) = (s.width.to_u32(), s.height.to_u32())
+            let _ = r.with_window(ui.app.MAIN) { mut win =>
+                let min = least(zoom)
+                let _ = win.set_min_size(min.w, min.h)
+                let _ = win.set_ui_scale((zoom * 1000.0 + 0.5).to_u64())
+                if !first {
+                    win.set_logical_size(w, h)
+                    // The host does not tell the page of a size it was given.
+                    let _ = ui.WindowHost.post_event(win.host_handle(), RESIZED, 0, w.to_i64() * 16, h.to_i64() * 16)
+                }
+            }
+            changed = true
+        }
+        if !s.copy.is_empty() {
+            let link = std.mem.replace(mut s.copy, "")
+            let done = false
+            let _ = r.with_window(ui.app.MAIN) { mut win => done = win.clipboard_write(link) }
+            s.say(if done { "Link copied" } else { "The link could not be copied" })
+            changed = true
+        }
+        if carry_out(mut s, lines) { changed = true }
+        for p in std.mem.replace(mut painted, []) {
+            if s.miss(p) { continue }
+            if p.size == HERO { s.tints.insert(p.url.clone(), tint_of(p.rgba)) }
+            let key = cover_key(p.url, p.size)
+            let _ = r.with_window(ui.app.MAIN) { mut win =>
+                if kept.len() < PICTURES {
+                    kept.push(key.clone())
+                } else {
+                    let old = std.mem.replace(mut kept[oldest], key.clone())
+                    if s.images.remove(old) is .Some(id) { win.release_image(id) }
+                    oldest = (oldest + 1) % PICTURES
+                }
+                let id = win.upload_image(p.rgba.view_of(), p.w, p.h)
+                s.images.insert(key.clone(), id)
+            }
+            changed = true
+        }
+        if changed {
+            r.invalidate_all()
+            r.wake_now()
+        }
+    }
+    // The window is already gone: there is nowhere left to say it.
+    let _ = saved(s.settings())
+    0
+}

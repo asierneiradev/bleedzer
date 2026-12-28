@@ -1,0 +1,12 @@
+/// Sound through libmpv, from bytes in memory.
+Package {
+    name: "sound"
+    ffi: Ffi {
+        symbols: ["bs_*"]
+        linux: Link {
+            c_sources: ["sound.c"]
+            c_flags: ["-std=c17", "-O2", "-Wall", "-Wextra"]
+            libs: ["mpv", "m"]
+        }
+    }
+}

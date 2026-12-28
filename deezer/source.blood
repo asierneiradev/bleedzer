@@ -1,0 +1,247 @@
+/// Where a track's sound comes from.
+namespace deezer
+
+pub linear struct Source {
+    /// Only the 30 s Deezer gives away.
+    pub preview: bool
+    pub size: Option<u64>
+    /// What Deezer gave of a whole song: "FLAC", "MP3_320"... or "".
+    pub format: str = ""
+    /// What to multiply the volume by so that it sounds as loud as the rest; 1 when Deezer does not say.
+    pub level: f32 = 1.0
+    priv stream: net.Stream
+    priv stripe: Stripe
+}
+
+/// Appends bytes ready to decode, maybe none after a short wait; false at the end.
+pub fn Source.read(mut src: Source, mut out: std.bytes.Bytes) -> bool needs { net.Http } fails { Failed } {
+    try {
+        if src.stripe.cipher.len() == 0 { return net.Http.read(mut src.stream, mut out)? }
+        let data = std.bytes.Bytes.new()
+        let more = net.Http.read(mut src.stream, mut data)?
+        let before = out.len()
+        Stripe.feed(mut src.stripe, data.view_of(), mut out)
+        if !more { Stripe.flush(mut src.stripe, mut out) }
+        // The tail counts: false comes on the next call.
+        more || out.len() > before
+    } catch {
+        net.Failed { why } => fail Failed { why: "The audio was cut off: {}", with: why }
+    }
+}
+
+pub fn Source.close(move src: Source) needs { net.Http } {
+    let Source { stream, .. } = src
+    net.Http.close(move stream)
+}
+
+priv fn open_source(url: str, preview: bool, move stripe: Stripe) -> Source needs { net.Http } fails { Failed } {
+    try {
+        let stream = net.Http.open(net.Request { url: url.clone() })?
+        let status = stream.status
+        if status != 200 {
+            net.Http.close(move stream)
+            fail Failed { why: "The audio server replied with code {}", with: "$status" }
+        }
+        let size = stream.size
+        Source { preview, size, stream, stripe }
+    } catch {
+        net.Failed { why } => fail Failed { why: "Can't reach Deezer: {}", with: why }
+        _ => ?
+    }
+}
+
+/// A song the person uploaded has a negative id.
+priv fn uploaded(id: str) -> bool { std.text.starts_with(id, "-") }
+
+priv fn formats(id: str, best: model.Quality) -> str {
+    // An upload is only there as the file it was.
+    let names: Vec<str> = if uploaded(id) { ["MP3_MISC"] } else {
+        match best {
+            .Flac => ["FLAC", "MP3_320", "MP3_128"]
+            .Mp3_320 => ["MP3_320", "MP3_128"]
+            .Mp3_128 => ["MP3_128"]
+        }
+    }
+    std.text.join(["{\"cipher\":\"BF_CBC_STRIPE\",\"format\":\"${n}\"}" for n in names], ",")
+}
+
+/// The address and whether it is striped; "" when Deezer offers nothing for this token.
+priv fn Session.media(mut s: Session, id: str, token: str, best: model.Quality) -> (str, bool, str) needs { net.Http } fails { Failed } {
+    loop (again: bool = s.arl != "") {
+        let body = "{\"license_token\":${quoted(s.license)},\"media\":[{\"type\":\"FULL\",\"formats\":[${formats(id, best)}]}],\"track_tokens\":[${quoted(token)}]}"
+        let cookie = "arl=${s.arl}"
+        if s.sid != "" { cookie.push("; sid=${s.sid}") }
+        let res = exchange(net.Request {
+            method: "POST"
+            url: "https://media.deezer.com/v1/get_url"
+            headers: [("Content-Type", "application/json"), ("Cookie", cookie)]
+            body: std.text.into_bytes(body).into_vec()
+        })?
+        // 403 is also how an expired license token is answered.
+        if res.status == 403 && again {
+            s.refresh()?
+            continue(false)
+        }
+        if res.status == 403 { break ("", false, "") }
+        let r = answer(res)?
+        for d in all(r, "data", { d => all(d, "media", { m => offer(m) }) }) {
+            for o in d {
+                if o.0 != "" { return o.clone() }
+            }
+        }
+        break ("", false, "")
+    }
+}
+
+priv fn offer(m: std.json.Value) -> (str, bool, str) {
+    let urls = all(m, "sources", { d => text(d, "url") })
+    let striped = if m.get_view("cipher") is .Some(c) { text(c, "type") != "NONE" } else { true }
+    (if urls.len() > 0 { urls[0].clone() } else { "" }, striped, text(m, "format"))
+}
+
+/// The loudness Deezer brings every song to, in dB.
+const LOUDNESS: f64 = -15.0
+
+/// `GAIN`, as text, is how loud a song is, in dB.
+fn level_of(gain: str) -> f32 {
+    let db = std.num.parse_f64(gain) catch { std.Malformed => return 1.0 }
+    // Beyond this it is not a loudness.
+    if !(db > -80.0 && db < 20.0) { return 1.0 }
+    std.f64.exp((LOUDNESS - db) / 20.0 * 2.302585092994046).to_f32()
+}
+
+/// The whole track, with the secret and when Deezer offers it.
+priv fn Session.whole(mut s: Session, id: str, best: model.Quality, secret: str) -> Option<(str, Stripe, str, f32)> needs { net.Http } fails { Failed } {
+    let r = s.call("song.getListData", "{\"sng_ids\":[${quoted(id)}]}")?
+    // The track, and the one that stands in for it where it is not offered.
+    let found = all(r, "data", { d => ((text(d, "SNG_ID"), text(d, "TRACK_TOKEN"), text(d, "GAIN")), fallback(d)) })
+    if found.len() == 0 { return .None }
+    let first = found[0].clone()
+    for pick in [first.0.clone(), first.1.clone()] {
+        if pick.1 == "" { continue }
+        let got = s.media(pick.0, pick.1, best)?
+        if got.0 != "" {
+            let stripe = Stripe { pending: std.bytes.Bytes.new() }
+            if got.1 { stripe.cipher.push(Cipher.new(track_key(pick.0, secret))) }
+            return .Some((got.0.clone(), stripe, got.2.clone(), level_of(pick.2)))
+        }
+    }
+    .None
+}
+
+priv fn fallback(d: std.json.Value) -> (str, str, str) {
+    if d.get_view("FALLBACK") is .Some(f) { (text(f, "SNG_ID"), text(f, "TRACK_TOKEN"), text(f, "GAIN")) } else { ("", "", "") }
+}
+
+/// The whole track when a session and Deezer's secret allow it; otherwise, the preview.
+pub fn Session.source(mut s: Session, track: model.Track, best: model.Quality) -> Source needs { net.Http } fails { Failed } {
+    if track.stream != "" { return open_source(track.stream, false, Stripe { pending: std.bytes.Bytes.new() })? }
+    let signed = s.arl != ""
+    if signed {
+        if s.track_secret() is .Some(secret) {
+            if s.whole(track.id, best, secret)? is .Some(got) {
+                let src = open_source(got.0, false, got.1.clone())?
+                src.format = got.2.clone()
+                src.level = got.3
+                return src
+            }
+        }
+    }
+    let id = track.id.clone()
+    if uploaded(id) {
+        fail Failed { why: if signed { "Deezer won't deliver this song you uploaded" } else { "Songs you uploaded can only be played in full while signed in" } }
+    }
+    if !plain(id) { fail Failed { why: "Deezer has no preview for this song" } }
+    let r = fetch("$PUBLIC/track/$id")?
+    let url = text(r, "preview")
+    if url == "" { fail Failed { why: "Deezer has no preview for this song" } }
+    let src = open_source(url, true, Stripe { pending: std.bytes.Bytes.new() })?
+    src.level = level_of(text(r, "gain"))
+    src
+}
+
+/// One play of a whole song. `began` and `ended` are in seconds since 1970.
+pub struct Listen {
+    pub track: str
+    /// What Deezer gave: "FLAC", "MP3_320"...
+    pub format: str = ""
+    /// The list it was played from, when that is known.
+    pub from: Option<model.Place> = .None
+    pub began: u64 = 0
+    pub ended: u64 = 0
+    /// How long it sounded, without what was jumped over.
+    pub secs: u64 = 0
+    /// At least three quarters of it were heard.
+    pub whole: bool = false
+    pub seeks: u64 = 0
+    pub pauses: u64 = 0
+    pub shuffle: bool = false
+    /// A UUID of this play.
+    pub stream_id: str = ""
+    /// The song that sounds after it, or "".
+    pub next: str = ""
+}
+
+/// How many reports wait for the network, and how many of them go with one new one.
+const WAITING: u64 = 50
+const AT_ONCE: u64 = 5
+
+/// Tells Deezer that a song was heard, as its own apps do: it feeds the history, the
+/// recommendations and what artists are paid.
+pub fn Session.listened(mut s: Session, l: Listen) needs { net.Http } fails { Failed } {
+    if s.arl == "" || l.format == "" { return }
+    s.ready()?
+    let kind: u64 = if l.whole { 1 } else { 0 }
+    let ctxt = s.context(l.from)
+    let stream = if l.stream_id == "" { "" } else { ",\"stream_id\":${quoted(l.stream_id)}" }
+    let next = if l.next == "" { "" } else { ",\"next_media\":{\"media\":{\"id\":${quoted(l.next)},\"type\":\"song\"}}" }
+    let _ = s.call("log.listen", "{\"params\":{\"timestamp\":${l.began},\"ts_listen\":${l.ended},\"type\":$kind,\"lt\":${l.secs},\"stat\":{\"seek\":${l.seeks},\"pause\":${l.pauses},\"sync\":0}$ctxt,\"media\":{\"id\":${quoted(l.track)},\"type\":\"song\",\"format\":${quoted(l.format)}},\"payload\":{},\"dev\":{\"v\":\"bleedzer\",\"t\":0},\"ls\":[],\"is_shuffle\":${l.shuffle}$stream}$next}")?
+}
+
+/// Sends `l`, and some of those that did not get through before. What the network stops waits in
+/// `waiting`, in memory only; what Deezer refuses is dropped.
+pub fn Session.report(mut s: Session, move l: Listen, mut waiting: Vec<Listen>) needs { net.Http } {
+    waiting.push(l)
+    if waiting.len() > WAITING {
+        // There are more than `WAITING`, so there is a first one.
+        let .Ok(_) = try waiting.remove(0) else { return }
+    }
+    for _ in 0..AT_ONCE {
+        // The newest first: on the way out there may be time for one.
+        let one = waiting.pop() catch { std.NotFound {} => return }
+        let again = try {
+            s.listened(one)?
+            false
+        } catch {
+            Failed { network, .. } => network
+        }
+        if again {
+            waiting.push(one)
+            return
+        }
+    }
+}
+
+/// The `ctxt` field, with its comma, under the names Deezer's apps use; "" when the list is not one of theirs.
+fn Session.context(s: Session, from: Option<model.Place>) -> str {
+    let .Some(place) = from else { return "" }
+    let kind = ""
+    let id = ""
+    match place {
+        .Album(x) => { kind = "album_page"; id = x.clone() }
+        .Playlist(x) => { kind = "playlist_page"; id = x.clone() }
+        .Loved => { kind = "playlist_page"; id = s.loved_list.clone() }
+        .Artist(x) => { kind = "artist_top"; id = x.clone() }
+        .Search(x) => { kind = "search_page"; id = x.clone() }
+        .Flow => { kind = "flow"; id = "deezer" }
+        .Mix(of) => {
+            if after(of, "flow:") is .Some(x) { kind = "flow"; id = x }
+            if after(of, "artist:") is .Some(x) { kind = "artist_smartradio"; id = x }
+            if after(of, "smart:") is .Some(x) { kind = "smarttracklist_page"; id = x }
+            if of == "library" { kind = "libraryshuffle"; id = "libraryshuffle" }
+        }
+        _ => {}
+    }
+    if kind == "" || id == "" { return "" }
+    ",\"ctxt\":{\"t\":\"$kind\",\"id\":${quoted(id)}}"
+}

@@ -1,0 +1,136 @@
+/// The settings of the account: what getUserData and pageAccount say, and how each is changed.
+namespace deezer
+
+/// The part of them that comes with the session.
+priv fn own_of(r: std.json.Value) -> model.Own {
+    let own = model.Own { lang: text(r, "SETTING_LANG"), country: text(r, "RECOMMENDATION_COUNTRY") }
+    let .Some(u) = r.get_view("USER") else { return own }
+    if text(u, "RECOMMENDATION_COUNTRY") != "" { own.country = text(u, "RECOMMENDATION_COUNTRY") }
+    if u.get_view("SETTING") is .Some(set) {
+        if set.get_view("global") is .Some(g) {
+            own.hidden = g.get_view("social").is_some() && !flag(g, "social")
+            // SETTING_LANG is the language of this visit, which the account's may not be.
+            if text(g, "language") != "" { own.lang = text(g, "language") }
+        }
+    }
+    if u.get_view("MULTI_ACCOUNT") is .Some(m) { own.kid = flag(m, "IS_KID") }
+    own.explicit = text(u, "EXPLICIT_CONTENT_LEVEL")
+    own.levels = all(u, "EXPLICIT_CONTENT_LEVELS_AVAILABLE", { l => scalar(l) })
+    own.explicit_locked = u.get_view("CAN_EDIT_EXPLICIT_CONTENT_LEVEL").is_some() && !flag(u, "CAN_EDIT_EXPLICIT_CONTENT_LEVEL")
+    own.channels = all(u, "OPTINS.channel", { c => named(c) })
+    own.groups = all(u, "OPTINS.group", { c => named(c) })
+    own.optins = all(u, "OPTINS.optin", { o => optin(o) })
+    own
+}
+
+priv fn named(c: std.json.Value) -> model.Choice {
+    let code = text(c, "name")
+    let name = text(c, "label")
+    model.Choice { name: if name == "" { code.clone() } else { name }, code }
+}
+
+priv fn choice(c: std.json.Value) -> model.Choice { model.Choice { code: text(c, "code"), name: text(c, "label") } }
+
+priv fn optin(o: std.json.Value) -> model.Optin {
+    let by: Vec<(str, bool)> = []
+    if o.get_view("channel") is .Some(c) {
+        if c is .Object { keys, .. } {
+            for i in 0..keys.len() { by.push((keys.get(i).clone(), flag(c, keys.get(i)))) }
+        }
+    }
+    let name = named(o)
+    model.Optin { name: name.code.clone(), label: name.name.clone(), about: text(o, "description"), group: text(o, "group"), by, confirm: all(o, "channels_requiring_validation", { c => scalar(c) }) }
+}
+
+priv fn device(d: std.json.Value) -> model.Device {
+    let name = text(d, "DEVICE_NAME")
+    if name == "" { name = text(d, "NAME") }
+    let system = text(d, "DEVICE_OS")
+    if system != "" { name = if name == "" { system } else { "$name - $system" } }
+    model.Device { id: text(d, "USER_DEVICE_SERIAL_ID"), name, added: day(text(d, "DATE")), last: day(text(d, "LAST_CONNECTION")) }
+}
+
+priv fn two(n: str) -> str { if n.len() == 1 { "0$n" } else { n.clone() } }
+
+/// "1990-5-3" as 03/05/1990, or "".
+priv fn birthday(d: str) -> str {
+    let p = d.split("-")
+    if p.len() != 3 || d.starts_with("0000") { return "" }
+    "${two(p[2])}/${two(p[1])}/${p[0]}"
+}
+
+/// 03/05/1990 as 1990-05-03, or "" when there is no such day or it is not written so.
+pub fn iso_day(shown: str) -> str {
+    let p = shown.trim().split("/")
+    if p.len() != 3 { return "" }
+    let iso = "${p[2]}-${two(p[1])}-${two(p[0])}"
+    if (try std.time.parse_date(iso)) is .Ok(d) { if d.year >= 1900 { return iso } }
+    ""
+}
+
+/// All of it, asked for again.
+fn Session.own_account(mut s: Session) -> model.Own needs { net.Http } fails { Failed } {
+    s.mine()?
+    s.refresh()?
+    let own = s.own.clone()
+    let home = s.call("deezer.pageAccount", "{\"tab\":\"home\"}")?
+    if home.get_view("USER_DATA") is .Some(u) {
+        own.name = text(u, "BLOG_NAME")
+        own.born = birthday(text(u, "BIRTHDAY"))
+        own.sex = text(u, "SEX")
+    }
+    own.langs = all(home, "LANGUAGES", { c => choice(c) })
+    own.countries = all(s.call("deezer.pageAccount", "{\"tab\":\"country_selector\"}")?, "COUNTRIES", { c => choice(c) })
+    let devices = s.call("deezer.pageAccount", "{\"tab\":\"devices\"}")?
+    own.devices = [d.clone() for d in all(devices, "USER_DEVICE_SERIALS.data", { d => device(d) }) if d.id != ""]
+    own.most_devices = num(devices, "MAX_NB_DEVICES")
+    own
+}
+
+/// Deezer answers some refusals with a plain false.
+priv fn yes(v: std.json.Value, why: str) fails { Failed } {
+    if v is .Bool { value } { if !value { fail Failed { why: why.clone() } } }
+    if v is .Null { fail Failed { why: why.clone() } }
+}
+
+/// What the web does after saving another language. It is saved already, so a failure here is not told.
+priv fn Session.visit_lang(s: Session, lang: str) -> bool needs { net.Http } {
+    if !plain(lang) { return false }
+    try { exchange(net.Request { url: "https://www.deezer.com/lang?lang=$lang&redirect=/account", headers: [("Cookie", "arl=${s.arl}; sid=${s.sid}")] })?.status < 400 } catch { Failed { .. } => false }
+}
+
+pub fn Session.set_own(mut s: Session, change: model.OwnChange) needs { net.Http } fails { Failed } {
+    let refused = "Deezer didn't save the change"
+    match change {
+        .Who { name, born, sex, lang } => {
+            let user: Vec<str> = []
+            if born != "" { user.push("\"BIRTHDAY\":${quoted(iso_day(born))}") }
+            if sex != "" { user.push("\"SEX\":${quoted(sex)}") }
+            if name != "" { user.push("\"BLOG_NAME\":${quoted(name)}") }
+            let more = if lang == "" { "" } else { ",\"LANG\":${quoted(lang)}" }
+            let got = try s.change("user.update", "{\"USER_DATA\":{${std.text.join(user, ",")}}$more}")
+            match move got {
+                .Ok(v) => {
+                    yes(v, refused)?
+                    if lang != "" { let _ = s.visit_lang(lang) }
+                }
+                .Err(e) => {
+                    // It says why by a name; the ones there are, are about these two.
+                    if e.code != "" && !e.signed_out { fail Failed { why: "Deezer doesn't accept those details. The name can't contain emojis and there is a minimum age.", code: e.code.clone() } }
+                    fail e.clone()
+                }
+            }
+        }
+        .Country(code) => {
+            let got = s.change("user.updateRecommendationCountry", "{\"RECOMMENDATION_COUNTRY\":${quoted(code)}}")?
+            if got.as_bool() != .Some(true) { fail Failed { why: refused } }
+        }
+        .Explicit(level) => yes(s.change("user.updateExplicitContentLevel", "{\"EXPLICIT_CONTENT_LEVEL\":${quoted(level)}}")?, refused)?
+        .Hidden(on) => yes(s.change("user.setSettings", "{\"settings\":{\"global\":{\"social\":${if on { "0" } else { "1" }}}}}")?, refused)?
+        .Optin(o) => {
+            let by = [ "${quoted(c.0)}:${c.1}" for c in o.by ]
+            yes(s.change("user.setOptins", "{\"OPTIN\":[{\"name\":${quoted(o.name)},\"channel\":{${std.text.join(by, ",")}}}]}")?, refused)?
+        }
+        .Device(id) => yes(s.change("device.deleteSerial", "{\"serial\":${quoted(id)}}")?, refused)?
+    }
+}

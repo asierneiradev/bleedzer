@@ -1,0 +1,263 @@
+/// A made-up library and player for the tests. No network, no account, no sound.
+namespace bleedzer
+
+priv fn made_pick(all: [str], i: u64) -> str { all[i % all.len()].clone() }
+
+priv fn made_band(i: u64) -> model.Artist {
+    let names: [str; 8] = ["The Lanterns", "Marina Quiroga", "North Fog", "Óscar Beltrán", "The Riverside", "Distant Amber", "Electric Condor", "Inés and the Sea"]
+    model.Artist { id: "${i % 8}", name: made_pick(names, i), picture: "pretend:${40 + i % 8}", fans: 1200 + i * 317 }
+}
+
+priv fn made_record(i: u64) -> model.Album {
+    let names: [str; 9] = ["Rooftop Songs", "Tides", "The Last Tram", "Winter Garden", "Signals", "Dust and Neon", "Cartography", "Underground Rivers", "Way Home"]
+    model.Album { id: "${i % 9}", title: made_pick(names, i), artists: [made_band(i)], cover: "pretend:${i % 9}", date: "1${i % 9}/04/${2009 + i % 17}", explicit: i % 4 == 1 }
+}
+
+priv fn made_list(i: u64) -> model.Playlist {
+    let names: [str; 7] = ["Night driving", "Slow Sunday", "Run without looking back", "Coffee and rain", "Summer of '19", "Focus", "Discoveries"]
+    model.Playlist { id: "${i % 7}", title: made_pick(names, i), owner: "Alicia", cover: "pretend:${20 + i % 7}", tracks: 24 + i * 13, mine: i % 3 != 2 }
+}
+
+priv fn made_song(i: u64) -> model.Track {
+    let first: [str; 10] = ["Beacon", "Ash", "Highway", "Lightning", "Basement", "Shore", "Vertigo", "Daybreak", "Antenna", "Compass"]
+    let last: [str; 7] = ["in the fog", "in April", "unnamed", "blue", "for two", "(live)", "at dawn"]
+    let a = made_record(i / 3 + i % 4)
+    model.Track {
+        id: "${1000 + i}", title: "${made_pick(first, i)} ${made_pick(last, i * 3 + i / 10)}", artists: a.artists.clone()
+        album_id: a.id.clone(), album: a.title.clone(), cover: a.cover.clone()
+        ms: 141000 + (i * 7919) % 160000, explicit: i % 11 == 4, loved: i % 5 == 1, playable: i % 23 != 7, added: "0${1 + i % 9}/05/2026"
+    }
+}
+
+priv fn made_songs(from: u64, n: u64) -> Vec<model.Track> { [made_song(from + i) for i in 0..n] }
+
+priv fn made_mood(i: u64) -> model.Card {
+    let names: [str; 8] = ["Motivation", "Party", "Chill", "Melancholy", "Focus", "You and me", "Sunrise", "Night"]
+    model.Card { place: .Mix("flow:$i"), title: made_pick(names, i), cover: "pretend:${40 + i}", round: true }
+}
+
+priv fn made_show(i: u64) -> model.Card {
+    let names: [str; 5] = ["Platform Stories", "The Dead Hour", "Science in Slippers", "Voices of the Harbour", "Sound Map"]
+    model.Card { place: .Show("${i % 5}"), title: made_pick(names, i), cover: "pretend:${50 + i % 5}" }
+}
+
+priv fn made_channel(i: u64) -> model.Card {
+    let names: [str; 9] = ["Podcasts", "New releases", "Rock", "Electronic", "Workout", "1990s", "Jazz", "At home", "Flamenco"]
+    model.Card { place: .Channel("channels/$i"), title: made_pick(names, i), cover: "pretend:${60 + i}", color: .Some(0x151212) }
+}
+
+priv const LOVED: u64 = 10000
+priv const CHUNK: u64 = 2000
+
+priv fn choices(of: [(str, str)]) -> Vec<model.Choice> { [model.Choice { code: c.0.clone(), name: c.1.clone() } for c in of] }
+
+pub fn pretend_page(place: model.Place) -> model.Page {
+    match place {
+        .Home => model.Page {
+            place: .Home
+            shelves: [
+                model.Shelf { title: "Mixes inspired by…", sub: "Songs like the ones you play", tracks: made_songs(20, 18) },
+                model.Shelf { title: "Flow", cards: [made_mood(i) for i in 0..8] },
+                model.Shelf { title: "Recently played", albums: [made_record(i) for i in 0..9], more: .Some(.Channel("channels/recent")) },
+                model.Shelf { title: "Playlists for you", playlists: [made_list(i) for i in 0..7] },
+                model.Shelf { title: "Artists you follow", artists: [made_band(i) for i in 0..8] },
+            ]
+        }
+        .Loved => model.Page { place: .Loved, title: "Favorite songs", cover: "pretend:99", subtitle: "Alicia", tracks: made_songs(0, CHUNK), total: LOVED }
+        .Flow => model.Page { place: .Flow, title: "Flow", cover: "pretend:98", tracks: made_songs(50, 40), total: 40 }
+        .Albums => model.Page { place: .Albums, shelves: [model.Shelf { title: "Albums", albums: [made_record(i) for i in 0..40] }] }
+        .Artists => model.Page { place: .Artists, shelves: [model.Shelf { title: "Artists", artists: [made_band(i) for i in 0..8] }] }
+        .Playlists => model.Page { place: .Playlists, shelves: [model.Shelf { title: "Playlists", playlists: [made_list(i) for i in 0..7] }] }
+        .Podcasts => model.Page { place: .Podcasts, shelves: [model.Shelf { title: "Podcasts", cards: [made_show(i) for i in 0..5] }] }
+        .Show(id) => {
+            let n = std.num.parse_u64(id) catch { std.Malformed => 0, std.Overflow => 0 }
+            let c = made_show(n)
+            let tracks = made_songs(n * 3, 12)
+            for t in mut tracks { t.stream = "https://example.com/e.mp3"; t.id = "e${t.id}"; t.cover = c.cover.clone(); t.playable = true; t.artists = [model.Artist { id: "", name: c.title.clone() }] }
+            model.Page { place: .Show(id.clone()), title: c.title.clone(), subtitle: "Made-up Radio", about: "Every week, a story that never happened.", cover: c.cover.clone(), tracks, total: 12 }
+        }
+        .Channel(path) => model.Page {
+            place: .Channel(path.clone()), title: if path == "channels/explore" { "Explore" } else { "Channel" }
+            shelves: [
+                model.Shelf { title: "Categories", wrap: true, cards: [made_channel(i) for i in 0..9] },
+                model.Shelf { title: "Albums right now", sub: "Most played", albums: [made_record(i) for i in 0..9], more: .Some(.Channel("channels/x")) },
+                model.Shelf { title: "Podcasts", cards: [made_show(i) for i in 0..5] },
+            ]
+        }
+        .Mix(of) => model.Page { place: .Mix(of.clone()), title: "Mix", tracks: made_songs(70, 40), total: 40 }
+        .Search(q) => {
+            let none = q.lower() == "nothing"
+            model.Page {
+                place: .Search(q.clone())
+                tracks: if none { [] } else { made_songs(q.len() * 13, 5) }
+                shelves: if none { [] } else { [
+                    model.Shelf { title: "Albums", albums: [made_record(i + 2) for i in 0..6] },
+                    model.Shelf { title: "Artists", artists: [made_band(i + 1) for i in 0..6] },
+                ] }
+            }
+        }
+        .Album(id) => {
+            let n = std.num.parse_u64(id) catch { std.Malformed => 0, std.Overflow => 0 }
+            let a = made_record(n)
+            let by = [x.name.clone() for x in a.artists]
+            let tracks = made_songs(n * 31, 11)
+            for t in mut tracks { t.cover = a.cover.clone(); t.album = a.title.clone(); t.artists = a.artists.clone(); t.playable = true }
+            model.Page { place: .Album(id.clone()), title: a.title.clone(), subtitle: std.text.join(by, ", "), by: a.artists.clone(), note: "${a.date} • 1063 fans", explicit: a.explicit, cover: a.cover.clone(), tracks, total: 11 }
+        }
+        .Artist(id) => {
+            let n = std.num.parse_u64(id) catch { std.Malformed => 0, std.Overflow => 0 }
+            let a = made_band(n)
+            model.Page {
+                place: .Artist(id.clone()), title: a.name.clone(), subtitle: deezer.fans(a.fans, .En), about: "A made-up band to try this screen.\nIt does not exist.", cover: a.picture.clone()
+                tracks: made_songs(n * 17, 18)
+                shelves: [model.Shelf { title: "Discography", albums: [made_record(n + i) for i in 0..6] }, model.Shelf { title: "Similar artists", artists: [made_band(i) for i in 0..8] }]
+            }
+        }
+        .Profile(id) => {
+            let people: [str; 4] = ["Bruno Vidal", "Carla Soto", "Diego Mena", "Elena Prat"]
+            let all = [model.Card { place: .Profile("${i + 2}"), title: made_pick(people, i), cover: "pretend:${70 + i}", round: true } for i in 0..4]
+            model.Page { place: .Profile(id.clone()), title: "Alicia Romero", subtitle: "3 followers • 1 following", cover: "pretend:75", shelves: [model.Shelf { title: "Followers", cards: all.slice(0, 3) }, model.Shelf { title: "Following", cards: all.slice(3, 4) }] }
+        }
+        .Taste { artists, out } => {
+            let page = model.Page { place: place.clone(), title: "Manage recommendations", cover: "pretend:41", note: "8 artists" }
+            if artists {
+                let n: u64 = if out { 2 } else { 8 }
+                page.shelves = [model.Shelf { title: "Artists", artists: [made_band(i) for i in 0..n] }]
+                return page
+            }
+            let whys: [str; 4] = ["An album you like", "You like it", "In one of your playlists", "You have played it"]
+            page.tracks = made_songs(if out { 300 } else { 100 }, 30)
+            page.total = 30
+            // Back from the evening of 28/12/2026, each step longer.
+            for i in 0..30 { page.tracks[i].since = 1_798_480_000 - (i * i * 20_000).to_i64() - (if out { 9_000_000 } else { 0 }) }
+            if !out { for i in 0..30 { page.tracks[i].why = made_pick(whys, i) } }
+            page
+        }
+        .Account => {
+            let langs: [(str, str); 4] = [("de", "Deutsch"), ("en", "English"), ("es", "Español"), ("fr", "Français")]
+            let lands: [(str, str); 6] = [("DE", "Germany"), ("AR", "Argentina"), ("ES", "Spain"), ("FR", "France"), ("MX", "Mexico"), ("PT", "Portugal")]
+            let ways: [(str, str); 2] = [("optin_mail", "Email"), ("optin_push", "Notifications")]
+            let kinds: [(str, str); 2] = [("music", "Music"), ("podcasts", "Podcasts")]
+            model.Page { place: .Account, title: "Settings", own: .Some(model.Own {
+                name: "Alicia Romero", born: "03/05/1990", sex: "F", lang: "es", country: "ES", langs: choices(langs), countries: choices(lands)
+                explicit: "explicit_no_recommendation", levels: ["explicit_display", "explicit_no_recommendation", "explicit_hide"]
+                channels: choices(ways), groups: choices(kinds)
+                optins: [
+                    model.Optin { name: "new", label: "New releases", about: "Releases from the artists you follow", group: "music", by: [("optin_mail", true), ("optin_push", true)] }
+                    model.Optin { name: "tips", label: "Listening ideas", group: "music", by: [("optin_mail", false)] }
+                    model.Optin { name: "shows", label: "Podcasts you might like", group: "podcasts", by: [("optin_mail", false), ("optin_push", true)] }
+                ]
+                devices: [model.Device { id: "1", name: "Pixel - Android", added: "02/03/2025", last: "27/12/2026" }, model.Device { id: "2", name: "Living room - iOS", added: "11/09/2024" }], most_devices: 5
+            }) }
+        }
+        .History => model.Page { place: .History, title: "History", tracks: made_songs(40, 30), total: 30 }
+        .Playlist(id) => {
+            let n = std.num.parse_u64(id) catch { std.Malformed => 0, std.Overflow => 0 }
+            let p = made_list(n)
+            model.Page { place: .Playlist(id.clone()), title: p.title.clone(), subtitle: "by ${p.owner}", cover: p.cover.clone(), tracks: made_songs(n * 7, p.tracks), total: p.tracks, mine: p.mine, about: "For when there is no rush.", kind: 1 }
+        }
+    }
+}
+
+pub fn pretend_words() -> model.Lyrics {
+    let lines: [str; 14] = [
+        "The harbour lights go out", "and I am still here, awake", "counting boats that never come back",
+        "", "Tell me which light guides you", "when the night is so cold", "and nobody asks about you",
+        "", "The tide comes in, it rises", "it takes what I never had", "it leaves salt in my voice",
+        "", "Tell me which light guides you", "for I got lost without the two"
+    ]
+    .Timed([model.Verse { ms: i * 9000, words: lines[i].clone() } for i in 0..lines.len()])
+}
+
+pub fn pretend_notices() -> Vec<model.Notice> {
+    [
+        model.Notice { id: "1", title: "Tides", text: "Marina Quiroga released a new album you might like", foot: "1 day ago - New album", url: "/album/1", cover: "pretend:1" }
+        model.Notice { id: "2", title: "Discoveries", text: "Your playlist of the week", foot: "3 days ago", url: "/playlist/6", cover: "pretend:26" }
+        model.Notice { id: "3", title: "The Lanterns", text: "New song: Beacon in the fog", foot: "1 week ago - New single", url: "/album/0", cover: "pretend:0", read: true }
+    ]
+}
+
+pub fn pretend_account() -> model.Account { model.Account { id: "1", name: "Alicia Romero", plan: "Deezer HiFi", best: .Flac } }
+
+priv fn playing_row(mut s: State, at: u64) {
+    if at >= s.queue.len() { return }
+    let t = s.queue[at].clone()
+    let now = s.playing.clone()
+    now.track = .Some(t.clone())
+    now.on = true
+    now.at_ms = 0
+    now.total_ms = t.ms
+    now.preview = s.account.is_none()
+    s.told(.Queue { tracks: s.queue.clone(), at })
+    s.told(.Now(now))
+}
+
+/// Answers what the threads would.
+pub fn State.pretend_answer(mut s: State, move o: Out) {
+    match move o {
+        .Ask(a) => match move a {
+            .SignIn(_) | .SignInAgain => s.hear(.SignedIn(pretend_account()))
+            .SignOut => {}
+            // Pretending, the browser never answers: cancel, or paste anything.
+            .BeginSignIn | .CancelSignIn => {}
+            .Look(place) => s.hear(.Here(pretend_page(place)))
+            .Open { place, from } => {
+                let p = pretend_page(place)
+                if from == 0 {
+                    s.hear(.Here(p))
+                } else {
+                    let n = std.num.min(CHUNK, p.total - std.num.min(from, p.total))
+                    s.hear(.More { place, from, tracks: made_songs(from, n) })
+                }
+            }
+            .Words(track) => s.hear(.Words { track, words: pretend_words() })
+            .Love { track: _, on } => s.hear(.Done(if on { "Added to favorites" } else { "Removed from favorites" }))
+            .Save { on, .. } => s.hear(.Done(if on { "Saved to your library" } else { "Removed from your library" }))
+            .NewPlaylist { .. } => s.hear(.Done("Playlist created"))
+            .AddTo { .. } => s.hear(.Done("Added to playlist"))
+            .RemoveFrom { .. } => s.hear(.Done("Removed from the list"))
+            .EditPlaylist { .. } => s.hear(.Done("Playlist updated"))
+            .DeletePlaylist(id) => { s.hear(.Done("Playlist deleted")); s.hear(.Deleted(id.clone())) }
+            .Refill { .. } | .NoticeRead(_) | .Visit(_) | .Speak(_) | .Quit => {}
+            .Set(_) => s.hear(.Done("Saved"))
+            .Notices => if s.notices.is_empty() { s.hear(.Notices(pretend_notices())) }
+            .Ban { on, .. } => s.hear(.Done(if on { "It no longer counts for your recommendations" } else { "We can recommend it to you again" }))
+            .Dislike(_) => s.hear(.Done("We will not recommend it again"))
+            .Suggest(of) => s.hear(.Suggested { of: of.clone(), words: [of.clone(), "$of live", "$of acoustic", "$of remix"] })
+            .Link(_) => s.hear(.Go(.Album("1")))
+        }
+        .Deck(d) => match move d {
+            .Play { tracks, at, .. } => {
+                s.queue = tracks
+                playing_row(mut s, at)
+            }
+            .Jump { row } => playing_row(mut s, row)
+            .Next => playing_row(mut s, s.queue_at + 1)
+            .Previous => playing_row(mut s, if s.queue_at > 0 { s.queue_at - 1 } else { 0 })
+            .Toggle => if s.playing.track.is_some() { s.playing.on = !s.playing.on }
+            .Enqueue(t) => s.queue.push(t)
+            .PlayNext(t) => {
+                if s.queue.is_empty() { s.queue.push(t) } else { s.queue.insert(s.queue_at + 1, t.clone()) catch { std.NotFound => s.queue.push(t) } }
+            }
+            .Drop { row } => if row < s.queue.len() { let _ = s.queue.remove(row) ?? made_song(0) }
+            .Restore { .. } | .Refilled { .. } | .SignedIn(_) | .SignedOut | .Expired | .Resume | .Pause | .Seek { .. } | .Volume(_) | .Shuffle(_) | .Repeat(_) | .Quality(_) | .Curve(_) | .Notifications(_) | .Even(_) | .Quit => {}
+            .AddAll { tracks, next } => {
+                let row = if next && !s.queue.is_empty() { s.queue_at + 1 } else { s.queue.len() }
+                let all = s.queue.slice(0, row)
+                for t in tracks { all.push(t.clone()) }
+                for i in row..s.queue.len() { all.push(s.queue[i].clone()) }
+                s.told(.Queue { tracks: all, at: s.queue_at })
+            }
+            .Move { row, to } => {
+                let q = Queue.new(1)
+                q.restore(s.queue, s.queue_at)
+                q.move_row(row, to)
+                s.told(.Queue { tracks: q.tracks(), at: q.row() })
+            }
+            .Clear => if s.queue_at < s.queue.len() { s.told(.Queue { tracks: [s.queue[s.queue_at].clone()], at: 0 }) }
+        }
+    }
+}
+
+/// The window's drawing, without the pointer it asks for.
+pub fn draw(s: State, mut v: ui.View<Msg>) { let _ = draw_all(s, mut v) }

@@ -1,0 +1,15 @@
+namespace model
+
+test "a text comes in its language, or in English when it has no translation" {
+    assert Lang.En.tr("Close") == "Close" && Lang.Es.tr("Close") == "Cerrar"
+    assert Lang.Es.tr("Discovery (2001)") == "Discovery (2001)"
+    assert Lang.Es.fill("{} songs", ["3"]) == "3 canciones" && Lang.En.fill("{} songs", ["3"]) == "3 songs"
+    // What fills a hole is not looked at again.
+    assert Lang.En.fill("{} by {}", ["{}", "Ana"]) == "{} by Ana"
+}
+
+test "a language is known by its code or its locale" {
+    for l in LANGS { assert lang_named(l.names().0) == l }
+    assert lang_named("es_ES.UTF-8") == .Es && lang_named("es.UTF-8") == .Es
+    assert lang_named("C") == .En && lang_named("") == .En && lang_named("est") == .En
+}

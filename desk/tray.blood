@@ -1,0 +1,42 @@
+namespace desk
+
+/// The icon beside the clock, with its menu. It belongs to the thread that opened it.
+pub linear struct Tray { priv h: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum TrayOrder { Window, Toggle, Next, Previous, Quit, Love, Louder, Quieter, Mute }
+
+pub fn Tray.open() -> Tray needs { Dbus } fails { Failed } { tray_at("")? }
+
+priv fn tray_at(address: str) -> Tray needs { Dbus } fails { Failed } {
+    let h = Dbus.tray_open(std.bytes.of_str(address))
+    if h == 0 { fail Failed { why: "could not put the icon in the tray" } }
+    Tray { h }
+}
+
+/// Readable when the desktop asks for something; then call `next` until `.None`.
+pub fn Tray.fd(t: Tray) -> i32 needs { Dbus } { Dbus.tray_fd(t.h) }
+
+/// Whether the desktop shows the icon. If not, a hidden window could not be brought back.
+pub fn Tray.there(t: Tray) -> bool needs { Dbus } { Dbus.tray_there(t.h) != 0 }
+
+pub struct TrayState {
+    pub title: str = ""
+    pub playing: bool = false
+    pub shown: bool = true
+    /// The menu, a line each: hide, show, pause, play, next, previous, quit, favorite, volume up, volume down, mute.
+    /// One that is empty or missing does not show.
+    pub words: str = "Hide Bleedzer\nShow Bleedzer\nPause\nPlay\nNext\nPrevious\nQuit"
+}
+
+pub fn Tray.show(t: Tray, state: TrayState) needs { Dbus } { Dbus.tray_show(t.h, std.bytes.of_str(state.title), std.bytes.of_str(state.words), flag(state.playing), flag(state.shown)) }
+
+/// What was pressed, if anything. It serves the bus too, and never waits.
+pub fn Tray.next(t: Tray) -> Option<TrayOrder> needs { Dbus } {
+    match Dbus.tray_next(t.h) { 1 => .Some(TrayOrder.Window), 2 => .Some(TrayOrder.Toggle), 3 => .Some(TrayOrder.Next), 4 => .Some(TrayOrder.Previous), 5 => .Some(TrayOrder.Quit), 9 => .Some(TrayOrder.Love), 10 => .Some(TrayOrder.Louder), 11 => .Some(TrayOrder.Quieter), 12 => .Some(TrayOrder.Mute), _ => .None }
+}
+
+pub fn Tray.close(move t: Tray) needs { Dbus } {
+    let Tray { h } = t
+    Dbus.tray_close(h)
+}

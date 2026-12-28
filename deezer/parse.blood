@@ -1,0 +1,314 @@
+/// Deezer's JSON into model types. Ids and numbers come as text or as numbers, and any field may be missing.
+namespace deezer
+
+priv fn scalar(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.as_i64() is .Some(n) { return "$n" }
+    ""
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { scalar(x) } else { "" }
+}
+
+priv fn num(v: std.json.Value, key: str) -> u64 { std.text.parse_u64(text(v, key)) ?? 0 }
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { (x.as_bool() ?? false) || scalar(x) == "1" } else { false }
+}
+
+/// Each item of the list at `path` ("SONGS.data"); no list, no items.
+priv fn all<T>(v: std.json.Value, path: str, make: std.json.Value -> T) -> Vec<T> {
+    let dot = std.text.find(path, ".") ?? path.len()
+    let head: str = path[0..dot]
+    if v.get_view(head) is .Some(x) {
+        if dot < path.len() {
+            let rest: str = path[dot + 1..]
+            return all(x, rest, make)
+        }
+        let out: Vec<T> = []
+        for i in 0..x.len() {
+            if x.at_view(i) is .Some(item) { out.push(make(item)) }
+        }
+        return out
+    }
+    []
+}
+
+priv fn plain(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(std.text.byte(s, i)) { return false }
+    }
+    s.len() > 0
+}
+
+/// The picture with this hash, or "". A playlist without a picture of its own has four hashes, joined by dashes.
+priv fn image(kind: str, md5: str) -> str {
+    if !plain(md5.replace("-", "")) || !plain(kind) { return "" }
+    "https://e-cdns-images.dzcdn.net/images/$kind/$md5/250x250-000000-80-0-0.jpg"
+}
+
+/// "2026-12-31..." as 31/12/2026, or "".
+priv fn day(iso: str) -> str {
+    if iso.len() < 10 || !iso.is_char_boundary(4) || !iso.is_char_boundary(7) || !iso.is_char_boundary(10) || std.text.starts_with(iso, "0000") { return "" }
+    let y: str = iso[0..4]
+    let m: str = iso[5..7]
+    let d: str = iso[8..10]
+    "$d/$m/$y"
+}
+
+/// An ISO date, with its time or alone, in seconds since 1970; 0 for anything else.
+priv fn moment(iso: str) -> i64 {
+    if (try std.time.parse_rfc3339(iso)) is .Ok(t) { return t.ns / 1_000_000_000 }
+    if iso.len() < 10 || !iso.is_char_boundary(10) { return 0 }
+    let head: str = iso[0..10]
+    if (try std.time.parse_date(head)) is .Ok(d) { std.time.days_from_civil(d) * 86400 } else { 0 }
+}
+
+/// Seconds since 1970, or an ISO date.
+priv fn day_of(d: std.json.Value, key: str) -> str {
+    let raw = text(d, key)
+    let secs = std.text.parse_u64(raw) ?? 0
+    if secs == 0 || secs > 4_000_000_000 { return day(raw) }
+    day(std.time.format_date(std.time.utc(std.time.Timestamp { ns: secs.to_i64() * 1_000_000_000 }).date))
+}
+
+/// 25350 as "25,350 fans", with "." in Spanish.
+pub fn fans(n: u64, lang: model.Lang) -> str {
+    if n < 10000 { return lang.fill("{} fans", ["$n"]) }
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(if lang == .Es { "." } else { "," }) }
+        let c: str = digits[i..i + 1]
+        out.push(c)
+    }
+    lang.fill("{} fans", [out])
+}
+
+priv fn explicit_album(d: std.json.Value) -> bool {
+    if d.get_view("EXPLICIT_ALBUM_CONTENT") is .Some(e) { num(e, "EXPLICIT_LYRICS_STATUS") == 1 } else { false }
+}
+
+priv fn artist(d: std.json.Value) -> model.Artist {
+    model.Artist { id: text(d, "ART_ID"), name: text(d, "ART_NAME"), picture: image("artist", text(d, "ART_PICTURE")), fans: num(d, "NB_FAN") }
+}
+
+priv fn artists(d: std.json.Value) -> Vec<model.Artist> {
+    let out = all(d, "ARTISTS", { a => artist(a) })
+    if out.len() == 0 && text(d, "ART_ID") != "" { out.push(artist(d)) }
+    out
+}
+
+priv fn playable(d: std.json.Value) -> bool {
+    if d.get_view("FALLBACK") is .Some(_) { return true }
+    // A negative id is the person's own upload.
+    if std.text.starts_with(text(d, "SNG_ID"), "-") { return true }
+    if d.get_view("RIGHTS") is .Some(r) { return flag(r, "STREAM_SUB_AVAILABLE") || flag(r, "STREAM_ADS_AVAILABLE") }
+    true
+}
+
+priv fn track(d: std.json.Value) -> model.Track {
+    let title = text(d, "SNG_TITLE")
+    let version = text(d, "VERSION")
+    if version != "" { title.push(" $version") }
+    model.Track {
+        id: text(d, "SNG_ID")
+        title
+        artists: artists(d)
+        album_id: text(d, "ALB_ID")
+        album: text(d, "ALB_TITLE")
+        cover: image("cover", text(d, "ALB_PICTURE"))
+        ms: num(d, "DURATION") * 1000
+        explicit: flag(d, "EXPLICIT_LYRICS")
+        playable: playable(d)
+        added: day_of(d, "DATE_ADD")
+    }
+}
+
+priv fn album(d: std.json.Value) -> model.Album {
+    let date = text(d, "ORIGINAL_RELEASE_DATE")
+    if day(date) == "" { date = text(d, "PHYSICAL_RELEASE_DATE") }
+    if day(date) == "" { date = text(d, "DIGITAL_RELEASE_DATE") }
+    model.Album {
+        id: text(d, "ALB_ID")
+        title: text(d, "ALB_TITLE")
+        artists: artists(d)
+        cover: image("cover", text(d, "ALB_PICTURE"))
+        date: day(date)
+        explicit: explicit_album(d)
+    }
+}
+
+priv fn playlist(d: std.json.Value, user: str) -> model.Playlist {
+    let kind = text(d, "PICTURE_TYPE")
+    model.Playlist {
+        id: text(d, "PLAYLIST_ID")
+        title: text(d, "TITLE")
+        owner: text(d, "PARENT_USERNAME")
+        cover: image(if kind == "" { "playlist" } else { kind }, text(d, "PLAYLIST_PICTURE"))
+        tracks: num(d, "NB_SONG")
+        mine: user != "0" && text(d, "PARENT_USER_ID") == user
+    }
+}
+
+priv fn show(d: std.json.Value) -> model.Card {
+    model.Card { place: .Show(text(d, "SHOW_ID")), title: text(d, "SHOW_NAME"), cover: image("talk", text(d, "SHOW_ART_MD5")), explicit: flag(d, "SHOW_IS_EXPLICIT") }
+}
+
+/// An episode plays like a song, from its own address.
+priv fn episode(d: std.json.Value) -> model.Track {
+    let own = text(d, "EPISODE_IMAGE_MD5")
+    // Many shows still list http; only https is ever used.
+    let stream = text(d, "EPISODE_DIRECT_STREAM_URL")
+    if after(stream, "http://") is .Some(rest) { stream = "https://$rest" }
+    model.Track {
+        id: "e${text(d, "EPISODE_ID")}"
+        title: text(d, "EPISODE_TITLE")
+        artists: [model.Artist { id: "", name: text(d, "SHOW_NAME") }]
+        cover: image("talk", if own == "" { text(d, "SHOW_ART_MD5") } else { own })
+        ms: num(d, "DURATION") * 1000
+        explicit: flag(d, "SHOW_IS_EXPLICIT")
+        playable: std.text.starts_with(stream, "https://")
+        stream
+        added: day(text(d, "EPISODE_PUBLISHED_TIMESTAMP"))
+    }
+}
+
+// Deezer's own pages (page.get): sections of items, each with a target such as "/album/12".
+
+priv fn after(s: str, head: str) -> Option<str> {
+    if !std.text.starts_with(s, head) { return .None }
+    let rest: str = s[head.len()..]
+    if rest == "" { .None } else { .Some(rest.clone()) }
+}
+
+priv fn place_of(kind: str, id: str, target: str) -> Option<model.Place> {
+    if kind == "smarttracklist" && id != "" { return .Some(.Mix("smart:$id")) }
+    if kind == "livestream" && id != "" { return .Some(.Mix("live:$id")) }
+    if kind == "flow" { return .Some(if id == "default" || id == "" { .Flow } else { .Mix("flow:$id") }) }
+    if after(target, "/album/") is .Some(x) { return .Some(.Album(x)) }
+    if after(target, "/artist/") is .Some(x) { return .Some(.Artist(x)) }
+    if after(target, "/playlist/") is .Some(x) { return .Some(.Playlist(x)) }
+    if after(target, "/show/") is .Some(x) { return .Some(.Show(x)) }
+    if after(target, "/channels/") is .Some(x) { return .Some(.Channel("channels/$x")) }
+    if target == "/podcasts" { return .Some(.Channel("channels/podcasts")) }
+    .None
+}
+
+priv fn pictured(d: std.json.Value) -> str { image(text(d, "type"), text(d, "md5")) }
+
+priv fn hue(s: str) -> Option<u32> {
+    if s.len() != 7 || !std.text.starts_with(s, "#") { return .None }
+    let digits: str = s[1..]
+    let n: Option<u64> = try std.num.parse_u64_radix(digits, 16)
+    if n is .Some(x) { .Some(x.to_u32()) } else { .None }
+}
+
+priv fn card(d: std.json.Value, lang: model.Lang) -> Option<model.Card> {
+    let kind = text(d, "type")
+    let .Some(place) = place_of(kind, text(d, "id"), text(d, "target")) else { return .None }
+    let c = model.Card { place, title: text(d, "title"), sub: text(d, "subtitle"), round: kind == "artist" || kind == "flow" }
+    let pictures = all(d, "pictures", { p => pictured(p) })
+    if pictures.len() > 0 { c.cover = pictures[0].clone() }
+    if c.cover == "" {
+        if d.get_view("image_linked_item") is .Some(p) { c.cover = pictured(p) }
+    }
+    if d.get_view("data") is .Some(x) {
+        if kind == "album" {
+            let a = album(x)
+            c.sub = std.text.join([n.name.clone() for n in a.artists], ", ")
+            if a.date != "" { c.note = lang.fill("Released on {}", [a.date.clone()]) }
+            c.explicit = a.explicit
+        }
+        if kind == "artist" && num(x, "NB_FAN") > 0 { c.sub = fans(num(x, "NB_FAN"), lang) }
+        if kind == "show" { c.sub = "" }
+        if c.cover == "" {
+            if x.get_view("COVER") is .Some(p) { c.cover = image(text(p, "TYPE"), text(p, "MD5")) }
+        }
+    }
+    if kind == "channel" { c.color = .Some(hue(text(d, "background_color")) ?? 0x262322) }
+    .Some(c)
+}
+
+priv fn section(d: std.json.Value, lang: model.Lang) -> model.Shelf {
+    let sh = model.Shelf { title: text(d, "title"), sub: text(d, "subtitle"), more: place_of("", "", text(d, "target")), wrap: text(d, "layout") == "grid" }
+    for c in all(d, "items", { i => card(i, lang) }) {
+        if c is .Some(x) { sh.cards.push(x.clone()) }
+    }
+    for t in all(d, "items", { i => song_item(i) }) {
+        if t is .Some(x) { sh.tracks.push(x.clone()) }
+    }
+    sh
+}
+
+priv fn song_item(d: std.json.Value) -> Option<model.Track> {
+    let kind = text(d, "type")
+    if kind != "track" && kind != "song" { return .None }
+    if d.get_view("data") is .Some(x) { .Some(track(x)) } else { .None }
+}
+
+/// Someone's round card.
+priv fn person(d: std.json.Value) -> model.Card {
+    model.Card { place: .Profile(text(d, "USER_ID")), title: text(d, "BLOG_NAME"), cover: image("user", text(d, "USER_PICTURE")), round: true }
+}
+
+priv fn notice(d: std.json.Value) -> model.Notice {
+    let n = model.Notice { id: text(d, "id"), title: text(d, "title"), text: text(d, "subtitle"), foot: text(d, "footer"), url: text(d, "url"), read: flag(d, "read") }
+    if d.get_view("picture") is .Some(p) { n.cover = image(text(p, "cover_type"), text(p, "md5")) }
+    n
+}
+
+// The newer interface (GraphQL) names things its own way.
+
+/// Its pictures come as whole addresses: only the kind and the hash are taken from them.
+priv fn image_at(url: str) -> str {
+    let parts = url.split("/")
+    for i in 0..parts.len() { if parts[i] == "images" && i + 2 < parts.len() { return image(parts[i + 1], parts[i + 2]) } }
+    ""
+}
+
+priv fn first_image(d: std.json.Value, path: str) -> str {
+    let urls = all(d, path, { u => scalar(u) })
+    if urls.is_empty() { "" } else { image_at(urls[0]) }
+}
+
+priv fn node_artist(d: std.json.Value) -> model.Artist {
+    model.Artist { id: text(d, "id"), name: text(d, "name"), picture: first_image(d, "picture.small"), fans: num(d, "fansCount") }
+}
+
+priv fn node_track(d: std.json.Value) -> model.Track {
+    let t = model.Track { id: text(d, "id"), title: text(d, "title"), ms: num(d, "duration") * 1000, explicit: flag(d, "isExplicit"), cover: first_image(d, "album.cover.small") }
+    if d.get_view("album") is .Some(a) { t.album_id = text(a, "id"); t.album = text(a, "displayTitle") }
+    for a in all(d, "contributors.edges", { e => if e.get_view("node") is .Some(n) { node_artist(n) } else { model.Artist { id: "", name: "" } } }) {
+        if a.id != "" { t.artists.push(a.clone()) }
+    }
+    t
+}
+
+/// What put a song among the recommendations.
+priv fn origin(code: str, lang: model.Lang) -> str {
+    lang.tr(match code {
+        "PICKED_FROM_FAVORITES_ALBUMS" => "An album you like",
+        "PICKED_FROM_FAVORITES_TRACKS" => "You like it",
+        "PICKED_FROM_USERS_CREATED_PLAYLIST" => "In one of your playlists",
+        _ => "You've listened to it",
+    })
+}
+
+/// HTML as plain paragraphs.
+priv fn untagged(html: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < html.len() {
+        let lt = std.text.find_from(html, "<", at) ?? html.len()
+        let words: str = html[at..lt]
+        out.push(words)
+        if lt == html.len() { break }
+        let gt = std.text.find_from(html, ">", lt) ?? html.len() - 1
+        let tag: str = html[lt..gt + 1]
+        if tag == "</p>" || std.text.starts_with(tag, "<br") { out.push("\n") }
+        at = gt + 1
+    }
+    out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").trim().clone()
+}

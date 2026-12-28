@@ -1,0 +1,877 @@
+namespace deezer
+
+priv fn say(replies: std.sync.Channel<net.Response>, body: str) {
+    let _ = replies.try_send(net.Response { status: 200, body: std.text.into_bytes(body.clone()).into_vec(), cookies: [("sid", "s1")] })
+}
+
+priv fn hello(replies: std.sync.Channel<net.Response>, user: str) {
+    say(replies, "{\"error\":[],\"results\":{\"checkForm\":\"tok\",\"OFFER_NAME\":\"Deezer Premium\",\"USER\":{\"USER_ID\":$user,\"BLOG_NAME\":\"Ana\",\"LOVEDTRACKS_ID\":\"9\",\"OPTIONS\":{\"license_token\":\"lic\",\"web_hq\":true}}}}")
+}
+
+priv fn results(replies: std.sync.Channel<net.Response>, json: str) { say(replies, "{\"error\":[],\"results\":$json}") }
+
+priv fn stale(replies: std.sync.Channel<net.Response>) { say(replies, "{\"error\":{\"VALID_TOKEN_REQUIRED\":\"Invalid CSRF token\"},\"results\":{}}") }
+
+priv fn value(json: str) -> std.json.Value { std.json.Value.parse(json) ?? .Null }
+
+priv fn asked(seen: std.sync.Channel<net.Request>) -> Vec<str> {
+    let out: Vec<str> = []
+    while seen.try_recv() is .Ok(r) { out.push(r.url.clone()) }
+    out
+}
+
+test "ids and numbers come as text or number, and fields may be missing" {
+    let a = track(value("{\"SNG_ID\":-5,\"SNG_TITLE\":\"x\",\"VERSION\":\"(Live)\",\"DURATION\":\"3\",\"ART_ID\":27,\"ART_NAME\":\"Ana\",\"ALB_PICTURE\":\"ab12\",\"EXPLICIT_LYRICS\":\"1\"}"))
+    assert a.id == "-5" && a.title == "x (Live)" && a.ms == 3000 && a.explicit && a.playable
+    assert a.artists.len() == 1 && a.artists[0].id == "27"
+    assert std.text.ends_with(a.cover, "/cover/ab12/250x250-000000-80-0-0.jpg")
+    let b = track(value("{\"SNG_ID\":\"7\",\"RIGHTS\":{},\"ALB_PICTURE\":\"../x\"}"))
+    assert b.title == "" && b.ms == 0 && b.cover == "" && !b.playable
+    assert track(value("[]")).id == ""
+}
+
+test "a section of Deezer's own pages keeps what can be opened" {
+    let sh = section(value("{\"title\":\"Para ti\",\"layout\":\"grid\",\"target\":\"/channels/new\",\"items\":[{\"type\":\"album\",\"title\":\"Uno\",\"target\":\"/album/12\",\"pictures\":[{\"type\":\"cover\",\"md5\":\"ab12\"}],\"data\":{\"ART_ID\":\"3\",\"ART_NAME\":\"Ana\",\"DIGITAL_RELEASE_DATE\":\"2026-12-31\"}},{\"type\":\"channel\",\"title\":\"Rock\",\"target\":\"/channels/rock\",\"background_color\":\"#FF0010\"},{\"type\":\"flow\",\"id\":\"chill\",\"title\":\"Relax\"},{\"type\":\"livestream\",\"title\":\"Radio\",\"target\":\"/radio/1\"}]}"), .En)
+    assert sh.title == "Para ti" && sh.wrap && sh.more == .Some(.Channel("channels/new")) && sh.cards.len() == 3
+    assert sh.cards[0].place == .Album("12") && sh.cards[0].note == "Released on 31/12/2026" && std.text.contains(sh.cards[0].cover, "/cover/ab12/")
+    assert sh.cards[1].color == .Some(0xFF0010) && hue("#zz0010").is_none()
+    assert sh.cards[2].place == .Mix("flow:chill") && sh.cards[2].round
+}
+
+test "an episode plays from its own address, only over https" {
+    let e = episode(value("{\"EPISODE_ID\":\"5\",\"EPISODE_TITLE\":\"Uno\",\"SHOW_NAME\":\"Voces\",\"DURATION\":\"61\",\"EPISODE_DIRECT_STREAM_URL\":\"https://x.test/a.mp3\",\"EPISODE_PUBLISHED_TIMESTAMP\":\"2026-12-23 06:00:00\"}"))
+    assert e.id == "e5" && e.by() == "Voces" && e.ms == 61000 && e.added == "23/12/2026" && e.playable
+    assert episode(value("{\"EPISODE_ID\":\"5\",\"EPISODE_DIRECT_STREAM_URL\":\"http://x.test/a.mp3\"}")).stream == "https://x.test/a.mp3"
+    assert !episode(value("{\"EPISODE_ID\":\"5\",\"EPISODE_DIRECT_STREAM_URL\":\"file:///etc/passwd\"}")).playable
+}
+
+test "numbers, days and HTML read well" {
+    assert fans(9999, .En) == "9999 fans" && fans(25350, .En) == "25,350 fans" && fans(5267425, .Es) == "5.267.425 fans"
+    assert day("0000-00-00") == "" && day("2026") == "" && day_of(value("{\"D\":\"1798329600\"}"), "D") == "27/12/2026"
+    assert untagged("<p>Uno &amp; dos</p><p>tres<br>x</p>") == "Uno & dos\ntres\nx"
+}
+
+test "lyrics are timed, plain or missing" {
+    assert verses(value("{\"LYRICS_SYNC_JSON\":[{\"milliseconds\":\"1500\",\"line\":\"la\"},{\"line\":\"\"}],\"LYRICS_TEXT\":\"la\"}")) == .Timed([model.Verse { ms: 1500, words: "la" }])
+    assert verses(value("{\"LYRICS_TEXT\":\"la\"}")) == .Plain("la")
+    assert verses(value("{}")) == .Missing
+}
+
+priv fn renewal(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) -> bool needs { net.Http } fails { Failed } {
+    let s = Session.open("abc")
+    hello(replies, "5")
+    stale(replies)
+    hello(replies, "5")
+    results(replies, "1")
+    let got = s.call("x.y", "{}")?
+    assert scalar(got) == "1"
+    let urls = asked(seen)
+    assert urls.len() == 4 && std.text.contains(urls[2], "deezer.getUserData") && std.text.ends_with(urls[3], "api_token=tok")
+    // Only once: a second refusal is told.
+    stale(replies)
+    hello(replies, "5")
+    stale(replies)
+    assert (try s.call("x.y", "{}")).is_err()
+    assert asked(seen).len() == 3
+    // The session ran out.
+    stale(replies)
+    hello(replies, "0")
+    try {
+        let _ = s.call("x.y", "{}")?
+        false
+    } catch {
+        Failed { signed_out, .. } => signed_out
+    }
+}
+
+priv fn sound_js() -> str {
+    ";var a=\"%5B0x65%2C0x63%2C0x61%2C0x38%2C0x36%2C0x34%2C0x32%2C0x30%5D\",b=\"%5B0x66%2C0x64%2C0x62%2C0x39%2C0x37%2C0x35%2C0x33%2C0x31%5D\";"
+}
+
+priv fn sound_secret(replies: std.sync.Channel<net.Response>) {
+    say(replies, "<script src=\"https://cdn.test/app-web.1.js\"></script>")
+    say(replies, sound_js())
+}
+
+priv fn sound(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) -> bool needs { net.Http } fails { Failed } {
+    let t = model.Track { id: "7", title: "x" }
+    let anon = Session.open("")
+    say(replies, "{\"preview\":\"https://p.example/a.mp3\"}")
+    say(replies, "ID3 preview")
+    let p = anon.source(t, .Flac)?
+    let out = std.bytes.Bytes.new()
+    let ok = p.preview && (p.size ?? 0) == 11
+    let done = try drain(mut p, mut out)
+    p.close()
+    done?
+    assert ok && (out.to_str() ?? "") == "ID3 preview"
+    let _ = asked(seen)
+
+    // Signed in: the secret comes from Deezer's web script; the track is not offered, its stand-in is.
+    let s = Session.open("abc")
+    sound_secret(replies)
+    hello(replies, "5")
+    results(replies, "{\"data\":[{\"SNG_ID\":\"7\",\"TRACK_TOKEN\":\"t7\",\"GAIN\":\"-9\",\"FALLBACK\":{\"SNG_ID\":8,\"TRACK_TOKEN\":\"t8\",\"GAIN\":\"-15\"}}]}")
+    say(replies, "{\"data\":[{\"errors\":[{\"code\":2002}]}]}")
+    say(replies, "{\"data\":[{\"media\":[{\"cipher\":{\"type\":\"BF_CBC_STRIPE\"},\"sources\":[{\"url\":\"https://m.example/8\"}]}]}]}")
+    say(replies, "short tail, in the clear")
+    let w = s.source(t, .Mp3_320)?
+    let all_of_it = std.bytes.Bytes.new()
+    let whole = !w.preview && w.level == 1.0
+    let read = try drain(mut w, mut all_of_it)
+    w.close()
+    read?
+    assert whole && (all_of_it.to_str() ?? "") == "short tail, in the clear"
+    let urls = asked(seen)
+    urls.len() == 7 && urls[0] == "https://www.deezer.com/en/channels/explore" && urls[1] == "https://cdn.test/app-web.1.js" && urls[6] == "https://m.example/8"
+}
+
+priv fn drain(mut p: Source, mut out: std.bytes.Bytes) needs { net.Http } fails { Failed } {
+    while p.read(mut out)? {}
+}
+
+priv fn worker(replies: std.sync.Channel<net.Response>, inbox: std.sync.Channel<model.Ask>, news: std.sync.Channel<model.News>) -> u64 needs { net.Http } {
+    // A network failure, a library with no account, an arl that opens nothing, and the catalogue after it.
+    let _ = replies.try_send(net.Response { status: 0 })
+    hello(replies, "0")
+    hello(replies, "0")
+    hello(replies, "0")
+    results(replies, "{\"data\":[{\"SNG_ID\":1}],\"total\":\"60\"}")
+    let _ = inbox.try_send(.Open { place: .Search("a"), from: 0 })
+    let _ = inbox.try_send(.Open { place: .Loved, from: 0 })
+    let _ = inbox.try_send(.SignIn("abc"))
+    let _ = inbox.try_send(.Open { place: .Search("a"), from: 50 })
+    let _ = inbox.try_send(.Quit)
+    let rung = std.sync.Atomic.new<u64>(0)
+    library_on(inbox, news, { => let _ = rung.fetch_add(1, .SeqCst) })
+    rung.load(.SeqCst)
+}
+
+test "a stale token is renewed once, and a dead arl is told apart" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try renewal(replies, seen)) is .Ok(true)
+    }
+}
+
+test "the preview without a session, the whole track from the web secret" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try sound(replies, seen)) is .Ok(true)
+    }
+}
+
+test "the library thread survives failures" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    let inbox = std.sync.Channel.new<model.Ask>(0)
+    let news = std.sync.Channel.new<model.News>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    defer std.sync.Channel.close_drain(move inbox) { move _a => () }
+    defer std.sync.Channel.close_drain(move news) { move _n => () }
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert worker(replies, inbox, news) == 4
+    }
+    assert news.try_recv() is .Ok(.Failed { place: .Some(.Search(_)), .. })
+    assert news.try_recv() is .Ok(.Failed { place: .Some(.Loved), .. })
+    assert news.try_recv() is .Ok(.SignedOut { .. })
+    assert news.try_recv() is .Ok(.More { from: 50, .. })
+}
+
+/// All that an `arl` opens, from the start page to the play that is told.
+priv fn signed_in(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let s = Session.open("abc")
+    hello(replies, "5")
+    let who = s.account()?
+    assert who.id == "5" && who.name == "Ana" && who.best == .Mp3_320
+
+    results(replies, "{\"data\":[{\"SNG_ID\":\"7\"}]}")
+    results(replies, "{\"sections\":[{\"title\":\"Para ti\",\"layout\":\"horizontal-grid\",\"items\":[{\"type\":\"smarttracklist\",\"id\":\"daily-1\",\"title\":\"daily 1\",\"target\":\"/smarttracklist/daily-1\",\"data\":{\"COVER\":{\"MD5\":\"ab12\",\"TYPE\":\"cover\"}}},{\"type\":\"livestream\",\"id\":\"16260\",\"title\":\"LOS40\"}]}]}")
+    let home = s.page(.Home, 0)?
+    assert home.shelves[0].cards[0].place == .Mix("smart:daily-1") && home.shelves[0].cards[0].cover != ""
+    assert home.shelves[0].cards[1].place == .Mix("live:16260")
+
+    results(replies, "{\"DATA\":{\"TITLE\":\"daily 1\",\"COVER\":{\"MD5\":\"ab12\",\"TYPE\":\"cover\"}},\"SONGS\":{\"data\":[{\"SNG_ID\":7},{\"SNG_ID\":8}]}}")
+    let daily = s.page(.Mix("smart:daily-1"), 0)?
+    assert daily.title == "daily 1" && daily.total == 2 && daily.tracks[0].loved && !daily.tracks[1].loved
+
+    results(replies, "{\"LIVESTREAM_TITLE\":\"LOS40\",\"LIVESTREAM_URLS\":{\"data\":{\"64\":{\"aac\":\"https://r.example/a\"},\"128\":{\"mp3\":\"https://r.example/m\"}}}}")
+    assert s.page(.Mix("live:16260"), 0)?.tracks[0].stream == "https://r.example/m"
+
+    results(replies, "{\"TAB\":{\"shows\":{\"data\":[{\"SHOW_ID\":\"3\",\"SHOW_NAME\":\"Voces\"}]}}}")
+    assert s.page(.Podcasts, 0)?.shelves[0].cards[0].place == .Show("3")
+
+    say(replies, "{\"jwt\":\"pass\"}")
+    say(replies, "{\"data\":{\"track\":{\"lyrics\":{\"synchronizedLines\":[{\"line\":\"la\",\"milliseconds\":1500}]}}}}")
+    assert s.words("7")? == .Timed([model.Verse { ms: 1500, words: "la" }])
+    let _ = asked(seen)
+
+    results(replies, "true")
+    s.listened(Listen { track: "7", format: "MP3_320", began: 1000, ended: 1042, secs: 42 })?
+    // Nothing is told of a preview.
+    s.listened(Listen { track: "7", began: 1000, ended: 1030, secs: 30, whole: true })?
+    let .Ok(told) = seen.try_recv() else { assert false; return }
+    let body = std.text.from_utf8(told.body) ?? ""
+    assert std.text.contains(told.url, "log.listen") && std.text.contains(body, "\"ts_listen\":1042") && !std.text.contains(body, "abc")
+    assert asked(seen).len() == 0
+}
+
+test "an arl opens the start page, the lists made for the person, radios, podcasts and lyrics" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try signed_in(replies, seen)).is_ok()
+    }
+}
+
+priv fn sent(seen: std.sync.Channel<net.Request>) -> Vec<str> {
+    let out: Vec<str> = []
+    while seen.try_recv() is .Ok(r) {
+        if std.text.contains(r.url, "log.listen") { out.push(std.text.from_utf8(r.body) ?? "") }
+    }
+    out
+}
+
+priv fn reports(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let s = Session.open("abc")
+    hello(replies, "5")
+    results(replies, "true")
+    s.listened(Listen { track: "7", format: "FLAC", from: .Some(.Loved), began: 1000, ended: 1200, secs: 150, whole: true, seeks: 2, pauses: 1, shuffle: true, stream_id: "u-1", next: "8" })?
+    assert sent(seen) == ["{\"params\":{\"timestamp\":1000,\"ts_listen\":1200,\"type\":1,\"lt\":150,\"stat\":{\"seek\":2,\"pause\":1,\"sync\":0},\"ctxt\":{\"t\":\"playlist_page\",\"id\":\"9\"},\"media\":{\"id\":\"7\",\"type\":\"song\",\"format\":\"FLAC\"},\"payload\":{},\"dev\":{\"v\":\"bleedzer\",\"t\":0},\"ls\":[],\"is_shuffle\":true,\"stream_id\":\"u-1\"},\"next_media\":{\"media\":{\"id\":\"8\",\"type\":\"song\"}}}"]
+
+    assert s.context(.Some(.Mix("flow:chill"))) == ",\"ctxt\":{\"t\":\"flow\",\"id\":\"chill\"}"
+    assert s.context(.Some(.Mix("artist:27"))) == ",\"ctxt\":{\"t\":\"artist_smartradio\",\"id\":\"27\"}"
+    assert std.text.contains(s.context(.Some(.Mix("smart:d"))), "smarttracklist_page")
+    assert std.text.contains(s.context(.Some(.Mix("library"))), "libraryshuffle")
+    assert s.context(.Some(.Mix("track:1"))) == "" && s.context(.None) == ""
+
+    // Without network they wait; the next one takes them along, and a refused one is dropped.
+    let waiting: Vec<Listen> = []
+    let _ = replies.try_send(net.Response { status: 0 })
+    s.report(Listen { track: "1", format: "FLAC" }, mut waiting)
+    say(replies, "{\"error\":{\"DATA_ERROR\":\"no\"},\"results\":{}}")
+    results(replies, "true")
+    assert waiting.len() == 1
+    s.report(Listen { track: "2", format: "FLAC" }, mut waiting)
+    assert waiting.len() == 0 && sent(seen).len() == 3
+
+    for i in 0..60 {
+        let _ = replies.try_send(net.Response { status: 0 })
+        s.report(Listen { track: "$i", format: "FLAC" }, mut waiting)
+    }
+    assert waiting.len() == 50 && waiting[0].track == "10"
+}
+
+test "a play is told as Deezer's apps do, and waits for the network in memory" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try reports(replies, seen)).is_ok()
+    }
+}
+
+priv fn refills(replies: std.sync.Channel<net.Response>, inbox: std.sync.Channel<model.Ask>, news: std.sync.Channel<model.News>, seen: std.sync.Channel<net.Request>) needs { net.Http } {
+    // Further songs of a search, a Flow without an account, and a list whose answer is no good.
+    hello(replies, "0")
+    results(replies, "{\"data\":[{\"SNG_ID\":1},{\"SNG_ID\":2},{\"SNG_ID\":3}],\"total\":3}")
+    say(replies, "not json")
+    let _ = inbox.try_send(.Refill { place: .Search("a"), from: 2 })
+    let _ = inbox.try_send(.Refill { place: .Flow, from: 5 })
+    let _ = inbox.try_send(.Refill { place: .Playlist("1"), from: 100 })
+    let _ = inbox.try_send(.Quit)
+    library_on(inbox, news, { => })
+}
+
+test "a refill gives the songs past `from`, and a failed one an empty answer and no error" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    let inbox = std.sync.Channel.new<model.Ask>(0)
+    let news = std.sync.Channel.new<model.News>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    defer std.sync.Channel.close_drain(move inbox) { move _a => () }
+    defer std.sync.Channel.close_drain(move news) { move _n => () }
+    provide { net.Http.Fake(replies, seen, 7) } {
+        refills(replies, inbox, news, seen)
+    }
+    let .Ok(.Refilled { from, tracks, total, .. }) = news.try_recv() else { assert false; return }
+    assert from == 2 && tracks.len() == 1 && tracks[0].id == "3" && total == 3
+    assert news.try_recv() is .Ok(.Refilled { place: .Flow, from: 5, total: 0, .. })
+    assert news.try_recv() is .Ok(.Refilled { place: .Playlist(_), from: 100, total: 0, .. })
+    assert news.try_recv() is .Err(_)
+}
+
+priv fn edits(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let s = Session.open("abc")
+    hello(replies, "5")
+    results(replies, "true")
+    results(replies, "true")
+    results(replies, "{\"data\":[]}")
+    results(replies, "{\"DATA\":{\"PLAYLIST_ID\":\"3\",\"PARENT_USER_ID\":\"5\",\"STATUS\":2,\"DESCRIPTION\":\"d\"},\"SONGS\":{\"data\":[],\"total\":0}}")
+    s.edit_playlist("3", "a \"b\"", "c", 2)?
+    s.delete_playlist("3")?
+    let page = s.page(.Playlist("3"), 0)?
+    assert page.mine && page.kind == 2 && page.about == "d"
+    let sent: Vec<str> = []
+    while seen.try_recv() is .Ok(r) { sent.push("${r.url} ${std.bytes.to_str(r.body) ?? ""}") }
+    assert sent.len() == 5
+    assert std.text.contains(sent[1], "playlist.update") && std.text.ends_with(sent[1], "{\"playlist_id\":\"3\",\"title\":\"a \\\"b\\\"\",\"description\":\"c\",\"status\":2,\"songs\":[]}")
+    assert std.text.contains(sent[2], "playlist.delete") && std.text.ends_with(sent[2], "{\"playlist_id\":\"3\"}")
+}
+
+test "a song louder than the rest is turned down, and one Deezer says nothing of stays" {
+    let loud = level_of("-9")
+    assert loud > 0.501 && loud < 0.5013 && level_of("-15") == 1.0
+    assert level_of("") == 1.0 && level_of("x") == 1.0 && level_of("1e9") == 1.0
+}
+
+/// Songs already in a playlist are left out, and following someone goes by a call of its own.
+priv fn additions(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let twice = "{\"error\":{\"ERROR_DATA_EXISTS\":\"x\"},\"results\":{}}"
+    let s = Session.open("abc")
+    hello(replies, "5")
+    say(replies, twice)
+    results(replies, "{\"data\":[{\"SNG_ID\":\"1\"},{\"SNG_ID\":2}]}")
+    results(replies, "true")
+    assert s.add_to("3", ["1", "2", "4", "4"])?
+    assert std.text.contains(sent_body(seen, "playlist.addSongs"), "\"songs\":[[\"4\",0]]}")
+    say(replies, twice)
+    assert !s.add_to("3", ["1"])?
+    say(replies, twice)
+    results(replies, "{\"data\":[{\"SNG_ID\":\"1\"},{\"SNG_ID\":2}]}")
+    assert !s.add_to("3", ["1", "2"])?
+    say(replies, "{\"error\":{\"QUOTA_ERROR\":\"x\"},\"results\":{}}")
+    assert (try s.add_to("3", ["1", "2"])).is_err()
+    let _ = asked(seen)
+    results(replies, "7")
+    s.new_playlist("a", "", 1, ["1", "2", "1"])?
+    assert std.text.contains(sent_body(seen, "playlist.create"), "\"songs\":[[\"1\",0],[\"2\",0]]}")
+    results(replies, "true")
+    s.save(.Profile("8"), true)?
+    assert sent_body(seen, "friend.follow") == "{\"friend_id\":\"8\"}"
+    // Someone else's page says whether the person follows them.
+    results(replies, "{\"data\":[]}")
+    results(replies, "{\"DATA\":{\"USER\":{\"USER_ID\":\"8\",\"BLOG_NAME\":\"Bo\"}},\"TAB\":{\"followers\":{\"data\":[],\"total\":0}}}")
+    results(replies, "{\"DATA\":{\"USER\":{\"USER_ID\":\"8\",\"BLOG_NAME\":\"Bo\"}},\"TAB\":{\"following\":{\"data\":[],\"total\":0}}}")
+    results(replies, "{\"TAB\":{\"following\":{\"data\":[{\"USER_ID\":\"8\",\"BLOG_NAME\":\"Bo\"}],\"total\":1}}}")
+    assert s.page(.Profile("8"), 0)?.saved
+}
+
+test "songs already in a playlist do not keep the others out, and people are followed" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try additions(replies, seen)).is_ok()
+    }
+}
+
+priv fn refused(replies: std.sync.Channel<net.Response>, inbox: std.sync.Channel<model.Ask>, news: std.sync.Channel<model.News>) needs { net.Http } {
+    hello(replies, "5")
+    say(replies, "{\"error\":{\"DATA_ERROR\":\"no\"},\"results\":{}}")
+    results(replies, "{\"data\":[]}")
+    results(replies, "{\"DATA\":{\"PLAYLIST_ID\":\"3\"}}")
+    let _ = inbox.try_send(.SignIn("abc"))
+    let _ = inbox.try_send(.RemoveFrom { playlist: "3", tracks: ["7"] })
+    let _ = inbox.try_send(.Quit)
+    library_on(inbox, news, { => () })
+}
+
+test "a playlist is renamed and deleted, and the owner is told apart" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try edits(replies, seen)).is_ok()
+    }
+}
+
+test "a song Deezer will not take out brings its list again" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    let inbox = std.sync.Channel.new<model.Ask>(0)
+    let news = std.sync.Channel.new<model.News>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    defer std.sync.Channel.close_drain(move inbox) { move _a => () }
+    defer std.sync.Channel.close_drain(move news) { move _n => () }
+    provide { net.Http.Fake(replies, seen, 7) } {
+        refused(replies, inbox, news)
+    }
+    assert news.try_recv() is .Ok(.SignedIn(_))
+    assert news.try_recv() is .Ok(.Here(_))
+    assert news.try_recv() is .Ok(.Failed { .. })
+}
+
+test "links are read without the network, and only Deezer's own hosts count" {
+    assert link_of("https://www.deezer.com/track/3135556") == .Some(.Song("3135556"))
+    assert link_of("www.deezer.com/es/album/302127?utm_source=x#t") == .Some(.To(.Album("302127")))
+    assert link_of(" deezer.com/artist/27/ ") == .Some(.To(.Artist("27")))
+    assert link_of("https://www.deezer.com/fr/playlist/908622995") == .Some(.To(.Playlist("908622995")))
+    assert link_of("https://www.deezer.com/show/5") == .Some(.To(.Show("5")))
+    for p in [model.Place.Album("302127"), .Artist("27"), .Playlist("9"), .Show("5")] { assert link_of(link_to(p)) == .Some(.To(p.clone())) }
+    assert link_of(song_link("3135556")) == .Some(.Song("3135556"))
+    assert song_link("-12") == "" && link_to(.Home) == ""
+    assert link_of("link.deezer.com/s/30kDz?x=1") == .Some(.Short("https://link.deezer.com/s/30kDz?x=1"))
+    for bad in [
+        "https://deezer.com.evil.com/album/1", "https://evil.com/deezer.com/album/1", "https://evil.com@www.deezer.com/album/1",
+        "https://www.deezer.com@evil.com/album/1", "https://evil.com?www.deezer.com/album/1", "https://link.deezer.com.evil.com/s/x",
+        "http://www.deezer.com/album/1", "deezer://autolog/abc", "https://www.deezer.com/album/abc", "https://www.deezer.com/album/-1",
+        "https://www.deezer.com/album/", "https://www.deezer.com/radio/1", "https://www.deezer.com/album/1/more", "daft punk", "link.deezer.com", ""
+    ] {
+        assert link_of(bad).is_none()
+    }
+}
+
+priv fn spanish_session(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let s = Session.open("")
+    s.lang = .Es
+    hello(replies, "0")
+    results(replies, "{}")
+    results(replies, "{}")
+    assert s.page(.Home, 0)?.title == "Inicio"
+    let _ = s.page(.Album("1"), 0)?
+    assert std.text.contains(sent_body(seen, "deezer.pageAlbum"), "\"lang\":\"es\"")
+}
+
+test "a session in Spanish writes in Spanish and asks Deezer for it" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try spanish_session(replies, seen)).is_ok()
+    }
+}
+
+/// History, "not interested", suggestions and links.
+priv fn extras(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let s = Session.open("abc")
+    hello(replies, "5")
+    results(replies, "{\"data\":[]}")
+    results(replies, "{\"data\":[{\"SNG_ID\":\"7\"},{\"SNG_ID\":\"8\"},{\"SNG_ID\":7}],\"total\":300}")
+    let history = s.page(.History, 0)?
+    assert history.tracks.len() == 2 && history.tracks[1].id == "8" && history.total == 2
+    assert s.page(.History, 2)?.tracks.len() == 0
+
+    let _ = asked(seen)
+    results(replies, "true")
+    s.dislike("7")?
+    let .Ok(told) = seen.try_recv() else { assert false; return }
+    assert std.text.contains(told.url, "favorite_dislike.add") && (std.text.from_utf8(told.body) ?? "") == "{\"ID\":\"7\",\"TYPE\":\"song\"}"
+
+    results(replies, "{\"SUGGESTION\":[{\"QUERY\":\"Daft Punk\"},{\"HIGHLIGHT\":\"x\"}]}")
+    assert s.suggest("daf") == ["Daft Punk"]
+    // Nothing left to answer: a failure offers nothing.
+    assert s.suggest("daf").is_empty()
+
+    results(replies, "{\"data\":[{\"SNG_ID\":\"1\",\"ALB_ID\":\"302127\"}]}")
+    assert s.follow("deezer.com/track/1")? == .Album("302127")
+
+    let _ = asked(seen)
+    let _ = replies.try_send(net.Response { status: 302, location: "https://www.deezer.com/es/artist/27?utm=1" })
+    assert s.follow("link.deezer.com/s/abc")? == .Artist("27")
+    let .Ok(bare) = seen.try_recv() else { assert false; return }
+    assert bare.url == "https://link.deezer.com/s/abc" && bare.headers == [("Accept", "text/html")] && bare.body.is_empty()
+
+    for where in ["https://evil.com/album/1", "https://www.deezer.com/deezer-links-404", ""] {
+        let _ = replies.try_send(net.Response { status: 302, location: where.clone() })
+        assert (try s.follow("link.deezer.com/s/abc")).is_err()
+    }
+    assert asked(seen).len() == 3
+}
+
+test "history repeats no song, a dislike and suggestions are asked for, and links are followed bare" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try extras(replies, seen)).is_ok()
+    }
+}
+
+priv fn uploads(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) -> bool needs { net.Http } fails { Failed } {
+    let t = model.Track { id: "-7", title: "mine" }
+    // Without a session there is nothing to hear: no preview is asked for.
+    let anon = Session.open("")
+    let why = try {
+        let p = anon.source(t, .Flac)?
+        p.close()
+        ""
+    } catch {
+        Failed { why, .. } => why.clone()
+    }
+    let none_asked = asked(seen).len() == 0
+
+    let s = Session.open("abc")
+    sound_secret(replies)
+    hello(replies, "5")
+    results(replies, "{\"data\":[{\"SNG_ID\":-7,\"TRACK_TOKEN\":\"t7\"}]}")
+    say(replies, "{\"data\":[{\"media\":[{\"format\":\"MP3_MISC\",\"sources\":[{\"url\":\"https://m.example/u\"}]}]}]}")
+    say(replies, "sound")
+    let w = s.source(t, .Flac)?
+    let ok = !w.preview && w.format == "MP3_MISC"
+    w.close()
+    let list = ""
+    let formats = ""
+    let cookie = ""
+    while seen.try_recv() is .Ok(r) {
+        let body = std.text.from_utf8(r.body) ?? ""
+        if std.text.contains(r.url, "song.getListData") { list = body.clone() }
+        if std.text.contains(r.url, "get_url") {
+            formats = body.clone()
+            for h in r.headers { if h.0 == "Cookie" { cookie = h.1.clone() } }
+        }
+    }
+    ok && std.text.contains(list, "\"-7\"") && std.text.contains(formats, "MP3_MISC") && !std.text.contains(formats, "FLAC") && !std.text.contains(formats, "MP3_128") && std.text.contains(cookie, "arl=abc") && std.text.contains(cookie, "sid=s1") && std.text.contains(why, "you uploaded") && none_asked
+}
+
+test "an uploaded song is asked for as MP3_MISC only, and has no preview" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try uploads(replies, seen)) is .Ok(true)
+    }
+}
+
+test "a playlist without its own picture shows the covers of four albums" {
+    let p = playlist(value("{\"PLAYLIST_ID\":\"1\",\"PICTURE_TYPE\":\"cover\",\"PLAYLIST_PICTURE\":\"a1-b2-c3-d4\"}"), "0")
+    assert p.cover == "https://e-cdns-images.dzcdn.net/images/cover/a1-b2-c3-d4/250x250-000000-80-0-0.jpg"
+    assert playlist(value("{\"PLAYLIST_PICTURE\":\"../x\"}"), "0").cover == "" && playlist(value("{\"PLAYLIST_PICTURE\":\"-\"}"), "0").cover == ""
+}
+
+/// The bell, a profile and the recommendations.
+priv fn personal(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let s = Session.open("abc")
+    hello(replies, "5")
+    results(replies, "{\"NOTIFICATIONS\":{\"data\":[{\"id\":\"n1\",\"title\":\"Mareas\",\"subtitle\":\"Ana\",\"footer\":\"hoy\",\"url\":\"/album/12\",\"read\":false,\"picture\":{\"md5\":\"ab12\",\"cover_type\":\"cover\"}},{\"title\":\"sin id\"}]}}")
+    let notices = s.notices()?
+    assert notices.len() == 1 && !notices[0].read && notices[0].url == "/album/12" && std.text.contains(notices[0].cover, "/cover/ab12/")
+    let _ = asked(seen)
+    results(replies, "true")
+    s.notice_read("n1")?
+    let .Ok(told) = seen.try_recv() else { assert false; return }
+    assert std.text.contains(told.url, "notification.markAsRead") && (std.text.from_utf8(told.body) ?? "") == "{\"notif_ids\":[\"n1\"]}"
+
+    results(replies, "{\"data\":[]}")
+    results(replies, "{\"DATA\":{\"USER\":{\"USER_ID\":\"5\",\"BLOG_NAME\":\"Ana\",\"USER_PICTURE\":\"ab12\"}},\"TAB\":{\"followers\":{\"data\":[{\"USER_ID\":\"8\",\"BLOG_NAME\":\"Bo\"}],\"total\":1}}}")
+    results(replies, "{\"DATA\":{\"USER\":{\"USER_ID\":\"5\",\"BLOG_NAME\":\"Ana\",\"USER_PICTURE\":\"ab12\"}},\"TAB\":{\"following\":{\"data\":[],\"total\":0}}}")
+    let me = s.page(.Profile(""), 0)?
+    assert me.title == "Ana" && me.subtitle == "1 follower • 0 following" && std.text.contains(me.cover, "/user/ab12/")
+    assert me.shelves.len() == 2 && me.shelves[0].cards[0].place == .Profile("8") && me.shelves[1].cards.is_empty()
+
+    // Two stretches of songs. In the second one nothing is left, so the third is asked for at once.
+    let _ = asked(seen)
+    let song = "{\"id\":\"7\",\"title\":\"Faro\",\"duration\":61,\"album\":{\"id\":\"3\",\"displayTitle\":\"Mareas\",\"cover\":{\"small\":[\"https://x.test/images/cover/ab12/250x250-000000-80-0-0.jpg\"]}},\"contributors\":{\"edges\":[{\"node\":{\"id\":\"2\",\"name\":\"Ana\"}}]},\"isBannedFromRecommendation\":"
+    songs_like(replies, "{\"node\":$song false},\"metadata\":{\"trackOrigin\":\"PICKED_FROM_FAVORITES_TRACKS\",\"addedAt\":\"2026-12-27T10:00:00.000Z\"}}", "\"c1\"")
+    let taste: model.Place = .Taste { artists: false, out: false }
+    let first = s.page(taste, 0)?
+    assert first.total > 1 && first.tracks.len() == 1 && first.tracks[0].why == "You like it" && first.tracks[0].since == 1_798_365_600 && first.tracks[0].ms == 61000 && first.tracks[0].by() == "Ana"
+    assert std.text.contains(first.tracks[0].cover, "dzcdn.net/images/cover/ab12/") && first.note == "4 artists"
+    // The other list has a place of its own to go on from.
+    say(replies, "{\"jwt\":\"j\"}")
+    say(replies, "{\"data\":{\"me\":{\"bannedFromRecommendation\":{\"tracks\":{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"b1\"},\"edges\":[{\"node\":$song true},\"bannedAt\":\"2026-12-27\"}]},\"some\":{\"edges\":[]},\"estimatedArtistsCount\":1}}}}")
+    let banned = s.page(.Taste { artists: false, out: true }, 0)?
+    assert banned.tracks.len() == 1 && banned.tracks[0].since == 1_798_329_600 && banned.note == "1 artist"
+    songs_like(replies, "{\"node\":$song true}}", "\"c2\"")
+    songs_like(replies, "{\"node\":$song false}}", "null")
+    let more = s.page(taste, 1)?
+    assert more.tracks.len() == 1 && more.total == 2
+    let bodies: Vec<str> = []
+    while seen.try_recv() is .Ok(r) { if r.url == "https://pipe.deezer.com/api/" { bodies.push(std.text.from_utf8(r.body) ?? "") } }
+    assert bodies.len() == 4 && std.text.contains(bodies[1], "bannedAt") && std.text.contains(bodies[2], "\"after\":\"c1\"") && std.text.contains(bodies[3], "\"after\":\"c2\"")
+    // The end was reached: nothing more is asked for.
+    assert s.page(taste, 2)?.tracks.is_empty() && asked(seen).is_empty()
+
+    say(replies, "{\"jwt\":\"j\"}")
+    say(replies, "{\"data\":{\"unbanArtistFromRecommendation\":{\"__typename\":\"X\"}}}")
+    s.ban("2", .Artist, false)?
+    say(replies, "{\"jwt\":\"j\"}")
+    say(replies, "{\"errors\":[{\"message\":\"no\"}],\"data\":{\"banTrackFromRecommendation\":null}}")
+    assert (try s.ban("7", .Track, true)).is_err()
+}
+
+priv fn songs_like(replies: std.sync.Channel<net.Response>, edge: str, next: str) {
+    say(replies, "{\"jwt\":\"j\"}")
+    say(replies, "{\"data\":{\"me\":{\"customizeRecommendations\":{\"tracks\":{\"pageInfo\":{\"hasNextPage\":${if next == "null" { "false" } else { "true" }},\"endCursor\":$next},\"edges\":[$edge]},\"some\":{\"edges\":[]},\"estimatedArtistsCount\":4}}}}")
+}
+
+test "the bell, a profile and the recommendations are read, and a change that Deezer refuses fails" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try personal(replies, seen)).is_ok()
+    }
+}
+
+priv fn sent_body(seen: std.sync.Channel<net.Request>, method: str) -> str {
+    let body = ""
+    while seen.try_recv() is .Ok(r) { if std.text.contains(r.url, method) { body = std.text.from_utf8(r.body) ?? "" } }
+    body
+}
+
+/// The settings of the account.
+priv fn account_set(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let s = Session.open("abc")
+    results(replies, "{\"checkForm\":\"tok\",\"COUNTRY\":\"MX\",\"SETTING_LANG\":\"en\",\"USER\":{\"USER_ID\":5,\"RECOMMENDATION_COUNTRY\":\"ES\",\"SETTING\":{\"global\":{\"language\":\"es\",\"social\":false}},\"EXPLICIT_CONTENT_LEVEL\":\"explicit_hide\",\"EXPLICIT_CONTENT_LEVELS_AVAILABLE\":[\"explicit_display\",\"explicit_hide\"],\"OPTINS\":{\"channel\":[{\"name\":\"optin_mail\",\"label\":\"Email\"}],\"group\":[{\"name\":\"music\",\"label\":\"Música\"}],\"optin\":[{\"name\":\"new\",\"label\":\"Novedades\",\"group\":\"music\",\"channel\":{\"optin_mail\":true,\"optin_push\":false},\"channels_requiring_validation\":[\"optin_mail\"]}]}}}")
+    results(replies, "{\"USER_DATA\":{\"BLOG_NAME\":\"Ana\",\"BIRTHDAY\":\"1990-5-3\",\"SEX\":\"F\"},\"LANGUAGES\":[{\"code\":\"es\",\"label\":\"Español\"}]}")
+    results(replies, "{\"COUNTRIES\":[{\"code\":\"ES\",\"label\":\"España\"}]}")
+    results(replies, "{\"USER_DEVICE_SERIALS\":{\"data\":[{\"USER_DEVICE_SERIAL_ID\":\"77\",\"NAME\":\"Pixel\",\"DEVICE_OS\":\"Android\",\"DATE\":\"2025-03-02 10:00:00\"}]},\"MAX_NB_DEVICES\":5}")
+    // The page asks who the person is before anything else.
+    s.own = model.Own {}
+    let own = s.own_account()?
+    assert own.name == "Ana" && own.born == "03/05/1990" && own.sex == "F" && own.lang == "es" && own.country == "ES" && own.hidden && !own.kid && !own.explicit_locked
+    assert own.langs[0].name == "Español" && own.countries.len() == 1 && own.explicit == "explicit_hide" && own.levels.len() == 2 && s.country == "MX"
+    assert own.devices == [model.Device { id: "77", name: "Pixel - Android", added: "02/03/2025" }] && own.most_devices == 5
+    let o = own.optins[0].clone()
+    assert o.by == [("optin_mail", true), ("optin_push", false)] && o.confirm == ["optin_mail"] && own.groups[0].name == "Música"
+    let _ = asked(seen)
+
+    results(replies, "true")
+    // The visit that follows another language; it may fail.
+    let _ = replies.try_send(net.Response { status: 302 })
+    s.set_own(.Who { name: "Eva \"E\"", born: "31/12/1991", sex: "", lang: "fr" })?
+    assert sent_body(seen, "user.update") == "{\"USER_DATA\":{\"BIRTHDAY\":\"1991-12-31\",\"BLOG_NAME\":\"Eva \\\"E\\\"\"},\"LANG\":\"fr\"}"
+    results(replies, "true")
+    s.set_own(.Country("MX"))?
+    assert sent_body(seen, "user.updateRecommendationCountry") == "{\"RECOMMENDATION_COUNTRY\":\"MX\"}"
+    results(replies, "true")
+    s.set_own(.Hidden(true))?
+    assert sent_body(seen, "user.setSettings") == "{\"settings\":{\"global\":{\"social\":0}}}"
+    results(replies, "true")
+    s.set_own(.Optin(o))?
+    assert sent_body(seen, "user.setOptins") == "{\"OPTIN\":[{\"name\":\"new\",\"channel\":{\"optin_mail\":true,\"optin_push\":false}}]}"
+    results(replies, "false")
+    assert (try s.set_own(.Device("77"))) is .Err(_)
+    assert sent_body(seen, "device.deleteSerial") == "{\"serial\":\"77\"}"
+    say(replies, "{\"error\":{\"min_legal_age\":\"x\"},\"results\":{}}")
+    let why = try { s.set_own(.Who { name: "Eva", born: "", sex: "", lang: "" })?; "" } catch { Failed { why, .. } => why.clone() }
+    assert std.text.contains(why, "minimum age")
+}
+
+test "the settings of the account are read and changed" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try account_set(replies, seen)) is .Ok(_)
+    }
+}
+
+test "a birthday is a real day, written as in Spain" {
+    assert iso_day(" 3/5/1990 ") == "1990-05-03" && iso_day("31/12/2026") == "2026-12-31"
+    for bad in ["", "31/02/1990", "1990-05-03", "3/5/90", "a/b/c", "3/5/0190"] { assert iso_day(bad) == "" }
+    assert birthday("0000-00-00") == "" && birthday("1990-05-03") == "03/05/1990"
+}
+
+/// A stretch of the albums of a profile; `total` goes as written, and "" leaves it out.
+priv fn albums(replies: std.sync.Channel<net.Response>, ids: Vec<u64>, total: str) {
+    let data = std.text.join(["{\"ALB_ID\":\"$i\"}" for i in ids], ",")
+    let count = if total == "" { "" } else { ",\"total\":$total" }
+    results(replies, "{\"TAB\":{\"albums\":{\"data\":[$data]$count}}}")
+}
+
+/// The ids on the page of the albums, joined, and how many requests it took.
+priv fn shown(mut s: Session, seen: std.sync.Channel<net.Request>) -> (str, u64) needs { net.Http } fails { Failed } {
+    let _ = asked(seen)
+    let page = s.page(.Albums, 0)?
+    let ids = ""
+    for sh in page.shelves { ids = std.text.join([a.id.clone() for a in sh.albums], " ") }
+    (ids, asked(seen).len())
+}
+
+priv fn whole_library(replies: std.sync.Channel<net.Response>, seen: std.sync.Channel<net.Request>) needs { net.Http } fails { Failed } {
+    let s = Session.open("abc")
+    hello(replies, "5")
+    results(replies, "{\"data\":[]}")
+    albums(replies, [1, 2], "\"3\"")
+    albums(replies, [3], "\"3\"")
+    let got = shown(mut s, seen)?
+    assert got.0 == "1 2 3"
+
+    albums(replies, [1, 2], "3")
+    albums(replies, [3], "3")
+    let _ = s.page(.Albums, 0)?
+    let bodies: Vec<str> = []
+    while seen.try_recv() is .Ok(r) { bodies.push(std.text.from_utf8(r.body) ?? "") }
+    assert bodies == ["{\"user_id\":\"5\",\"tab\":\"albums\",\"nb\":500}", "{\"user_id\":\"5\",\"tab\":\"albums\",\"nb\":500,\"start\":2}"]
+
+    // `start` ignored: the same rows again.
+    albums(replies, [1, 2], "1000")
+    albums(replies, [1, 2], "1000")
+    assert shown(mut s, seen)? == ("1 2", 2)
+
+    // No `total`, or 0: on until nothing new comes.
+    albums(replies, [1], "")
+    albums(replies, [2], "")
+    albums(replies, [], "")
+    assert shown(mut s, seen)? == ("1 2", 3)
+    albums(replies, [1], "0")
+    albums(replies, [1], "0")
+    assert shown(mut s, seen)? == ("1", 2)
+
+    // A stretch that fails keeps what is here.
+    albums(replies, [1], "3")
+    let _ = replies.try_send(net.Response { status: 0 })
+    assert shown(mut s, seen)? == ("1", 2)
+
+    // The list shrank meanwhile, or grew at its head.
+    albums(replies, [1, 2], "5")
+    albums(replies, [], "2")
+    assert shown(mut s, seen)? == ("1 2", 2)
+    albums(replies, [1, 2], "4")
+    albums(replies, [2, 3], "4")
+    albums(replies, [4], "4")
+    assert shown(mut s, seen)? == ("1 2 3 4", 3)
+
+    // An answer without end does end.
+    for i in 0..101 { albums(replies, [i], "") }
+    assert shown(mut s, seen)?.1 == 100
+    albums(replies, [], "")
+    let _ = s.page(.Albums, 0)?
+
+    results(replies, "{}")
+    assert (try s.page(.Albums, 0)).is_err()
+
+    // A session that runs out half way is told.
+    albums(replies, [1], "3")
+    say(replies, "{\"error\":{\"NEED_USER_AUTH_REQUIRED\":\"x\"},\"results\":{}}")
+    hello(replies, "0")
+    let out = try {
+        let _ = s.page(.Albums, 0)?
+        false
+    } catch {
+        Failed { signed_out, .. } => signed_out
+    }
+    assert out
+}
+
+test "the whole library comes by stretches, whatever Deezer makes of `start`" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    provide { net.Http.Fake(replies, seen, 7) } {
+        assert (try whole_library(replies, seen)).is_ok()
+    }
+}
+
+priv fn left_behind(replies: std.sync.Channel<net.Response>, inbox: std.sync.Channel<model.Ask>, news: std.sync.Channel<model.News>) needs { net.Http } {
+    hello(replies, "5")
+    results(replies, "true")
+    results(replies, "{\"data\":[]}")
+    results(replies, "{}")
+    let _ = inbox.try_send(.Look(.Search("a")))
+    let _ = inbox.try_send(.SignIn("abc"))
+    let _ = inbox.try_send(.Look(.Search("b")))
+    let _ = inbox.try_send(.Love { track: "7", on: true })
+    let _ = inbox.try_send(.Look(.Search("c")))
+    inbox.close()
+    // No `Quit`: a closed inbox ends it too.
+    library_on(inbox, news, { => () })
+}
+
+test "a page with another behind it is not asked for, and the rest keeps its order" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    let inbox = std.sync.Channel.new<model.Ask>(0)
+    let news = std.sync.Channel.new<model.News>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    defer std.sync.Channel.release(move inbox)
+    defer std.sync.Channel.close_drain(move news) { move _n => () }
+    provide { net.Http.Fake(replies, seen, 7) } {
+        left_behind(replies, inbox, news)
+    }
+    assert news.try_recv() is .Ok(.SignedIn(_))
+    assert news.try_recv() is .Ok(.Done(_))
+    assert news.try_recv() is .Ok(.Here(model.Page { place: .Search("c"), .. }))
+    assert news.try_recv() is .Err(_)
+    assert asked(seen).len() == 4
+}
+
+priv fn leaving(replies: std.sync.Channel<net.Response>, inbox: std.sync.Channel<model.Ask>, news: std.sync.Channel<model.News>) needs { net.Http } {
+    hello(replies, "5")
+    results(replies, "true")
+    let _ = inbox.try_send(.SignIn("abc"))
+    let _ = inbox.try_send(.Look(.Search("a")))
+    let _ = inbox.try_send(.Love { track: "7", on: true })
+    let _ = inbox.try_send(.Look(.Search("b")))
+    let _ = inbox.try_send(.Quit)
+    library_on(inbox, news, { => () })
+}
+
+test "on the way out no page is asked for, and a change still goes" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    let inbox = std.sync.Channel.new<model.Ask>(0)
+    let news = std.sync.Channel.new<model.News>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    defer std.sync.Channel.close_drain(move inbox) { move _a => () }
+    defer std.sync.Channel.close_drain(move news) { move _n => () }
+    provide { net.Http.Fake(replies, seen, 7) } {
+        leaving(replies, inbox, news)
+    }
+    assert news.try_recv() is .Ok(.SignedIn(_))
+    assert news.try_recv() is .Ok(.Done(_))
+    assert news.try_recv() is .Err(_)
+    assert asked(seen).len() == 2
+}
+
+priv fn no_network(replies: std.sync.Channel<net.Response>, inbox: std.sync.Channel<model.Ask>, news: std.sync.Channel<model.News>) needs { net.Http } {
+    // No network, a server that is down, a page of some hotel's wifi, and at last Deezer.
+    let _ = replies.try_send(net.Response { status: 0 })
+    let _ = replies.try_send(net.Response { status: 503 })
+    say(replies, "<html>")
+    hello(replies, "5")
+    hello(replies, "0")
+    let _ = inbox.try_send(.SignIn("s3cret"))
+    for _ in 0..3 { let _ = inbox.try_send(.SignInAgain) }
+    let _ = inbox.try_send(.SignIn("dead"))
+    let _ = inbox.try_send(.Quit)
+    library_on(inbox, news, { => () })
+}
+
+test "a sign-in without network is told apart from a refused one, and goes again with the same arl" {
+    let replies = std.sync.Channel.new<net.Response>(0)
+    let seen = std.sync.Channel.new<net.Request>(0)
+    let inbox = std.sync.Channel.new<model.Ask>(0)
+    let news = std.sync.Channel.new<model.News>(0)
+    defer std.sync.Channel.release(move replies)
+    defer std.sync.Channel.release(move seen)
+    defer std.sync.Channel.close_drain(move inbox) { move _a => () }
+    defer std.sync.Channel.close_drain(move news) { move _n => () }
+    provide { net.Http.Fake(replies, seen, 7) } {
+        no_network(replies, inbox, news)
+    }
+    for _ in 0..3 {
+        let .Ok(.Offline(why)) = news.try_recv() else { assert false; return }
+        assert why != "" && !std.text.contains(why, "s3cret")
+    }
+    assert news.try_recv() is .Ok(.SignedIn(_))
+    assert news.try_recv() is .Ok(.SignedOut { .. })
+    for _ in 0..4 {
+        let .Ok(sent) = seen.try_recv() else { assert false; return }
+        assert sent.headers[1] == ("Cookie", "arl=s3cret; ")
+    }
+}

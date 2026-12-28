@@ -1,0 +1,340 @@
+/// The threads beside the window, and the porter between it and the library: it looks after the
+/// sign-in and the keyring, which the window must never wait for.
+namespace bleedzer
+
+pub enum KeyringJob { Save(str), Forget, Stop }
+
+/// The keyring may ask the person to unlock it, so it has a thread of its own.
+priv fn keyring_on(jobs: std.sync.Channel<KeyringJob>, found: std.sync.Channel<str>, window: std.sync.Channel<model.News>, bell: i32) needs { std.sys.Process, desk.Bell } {
+    if desk.Keyring.load() is .Some(arl) { let _ = found.try_send(arl.clone()) }
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed => return }
+        try {
+            match move job {
+                .Save(arl) => desk.Keyring.save(arl)?,
+                .Forget => desk.Keyring.forget()?,
+                .Stop => return
+            }
+        } catch {
+            desk.Failed { why } => {
+                let _ = window.try_send(.Done(why))
+                desk.Bell.ring(bell)
+            }
+        }
+    }
+}
+
+/// Where the porter sends things.
+pub enum PorterOut {
+    Library(model.Ask)
+    Player(model.ToPlayer)
+    Keyring(KeyringJob)
+    Window(model.News)
+    /// Answer with `taken`.
+    Take
+    /// Answer with `opened`.
+    Browse
+    GiveBack
+    /// Open this page of Deezer's in the browser.
+    Visit(str)
+}
+
+pub struct Porter {
+    priv signin: SignIn = SignIn {}
+    /// The last `arl` given to the library: kept once Deezer says it is good. Never show or log it.
+    priv arl: str = ""
+    /// What the keyring holds, as far as is known.
+    priv kept: str = ""
+    /// A sign-in or sign-out has been asked, so the keyring's `arl` is stale.
+    priv spoken: bool = false
+}
+
+pub fn Porter.asked(mut p: Porter, move ask: model.Ask, now_ms: u64, mut out: Vec<PorterOut>) {
+    let effects: Vec<SignInEffect> = []
+    match move ask {
+        .BeginSignIn => p.signin.begin(now_ms, mut effects),
+        .CancelSignIn => p.signin.end(mut effects),
+        // A pasted one. The window tells the player itself.
+        .SignIn(arl) => {
+            p.signin.end(mut effects)
+            p.arl = arl.clone()
+            p.spoken = true
+            out.push(.Library(.SignIn(arl)))
+        }
+        .SignOut => {
+            p.signin.end(mut effects)
+            p.arl = ""
+            p.kept = ""
+            p.spoken = true
+            out.push(.Keyring(.Forget))
+            out.push(.Library(.SignOut))
+        }
+        .Visit(url) => if url.starts_with("https://www.deezer.com/") { out.push(.Visit(url)) }
+        other => out.push(.Library(move other)),
+    }
+    p.carry(move effects, mut out)
+}
+
+pub fn Porter.heard(mut p: Porter, move news: model.News, mut out: Vec<PorterOut>) {
+    if news is .SignedIn(_) && p.arl != "" && p.arl != p.kept {
+        p.kept = p.arl.clone()
+        out.push(.Keyring(.Save(p.arl.clone())))
+    }
+    if news is .SignedOut { .. } {
+        // A new one that Deezer refuses leaves the one that is kept alone.
+        if p.arl != "" && p.arl == p.kept {
+            p.kept = ""
+            out.push(.Keyring(.Forget))
+        }
+        p.arl = ""
+    }
+    out.push(.Window(move news))
+}
+
+/// The `arl` the keyring had at the start.
+pub fn Porter.remembered(mut p: Porter, arl: str, mut out: Vec<PorterOut>) {
+    p.kept = arl.clone()
+    if !p.spoken { p.sign_in(arl, mut out) }
+}
+
+/// Another instance handed over `url`. Never log it.
+pub fn Porter.link(mut p: Porter, url: str, mut out: Vec<PorterOut>) {
+    if url.is_empty() { out.push(.Window(.Raise)); return }
+    let effects: Vec<SignInEffect> = []
+    p.signin.link(url, mut effects)
+    p.carry(move effects, mut out)
+}
+
+pub fn Porter.taken(mut p: Porter, ok: bool, mut out: Vec<PorterOut>) {
+    let effects: Vec<SignInEffect> = []
+    p.signin.taken(ok, mut effects)
+    p.carry(move effects, mut out)
+}
+
+pub fn Porter.opened(mut p: Porter, ok: bool, mut out: Vec<PorterOut>) {
+    let effects: Vec<SignInEffect> = []
+    p.signin.opened(ok, mut effects)
+    p.carry(move effects, mut out)
+}
+
+/// The sign-in's time.
+pub fn Porter.turn(mut p: Porter, now_ms: u64, mut out: Vec<PorterOut>) {
+    let effects: Vec<SignInEffect> = []
+    p.signin.tick(now_ms, mut effects)
+    p.carry(move effects, mut out)
+}
+
+pub fn Porter.leave(mut p: Porter, mut out: Vec<PorterOut>) {
+    let effects: Vec<SignInEffect> = []
+    p.signin.end(mut effects)
+    p.carry(move effects, mut out)
+}
+
+priv fn Porter.sign_in(mut p: Porter, arl: str, mut out: Vec<PorterOut>) {
+    p.arl = arl.clone()
+    p.spoken = true
+    out.push(.Library(.SignIn(arl.clone())))
+    out.push(.Player(.SignedIn(arl.clone())))
+}
+
+priv fn Porter.carry(mut p: Porter, move effects: Vec<SignInEffect>, mut out: Vec<PorterOut>) {
+    let batch = effects
+    for e in move batch {
+        match move e {
+            .Take => out.push(.Take),
+            .Browse => out.push(.Browse),
+            .GiveBack => out.push(.GiveBack),
+            .Use(arl) => p.sign_in(arl, mut out),
+            // No place: that is what tells the window the sign-in is over.
+            .Fail(why) => out.push(.Window(.Failed { place: .None, why })),
+        }
+    }
+}
+
+/// Does what the porter decided, and what follows from the answers.
+priv fn deliver(mut p: Porter, mut out: Vec<PorterOut>, window: std.sync.Channel<model.News>, library: std.sync.Channel<model.Ask>, player: std.sync.Channel<model.ToPlayer>, keyring: std.sync.Channel<KeyringJob>, bell: i32) needs { desk.Bell, desk.System, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    while !out.is_empty() {
+        let batch = std.mem.replace(mut out, [])
+        for o in move batch {
+            match move o {
+                .Library(a) => { let _ = library.try_send(move a) }
+                .Player(m) => { let _ = player.try_send(move m) }
+                .Keyring(j) => { let _ = keyring.try_send(move j) }
+                .Window(n) => {
+                    let _ = window.try_send(move n)
+                    desk.Bell.ring(bell)
+                }
+                .Take => p.taken(try { desk.Link.take()?
+                    true } catch { desk.Failed { .. } => false }, mut out),
+                .Browse => p.opened(try { desk.browse(deezer.LOGIN)?
+                    true } catch { desk.Failed { .. } => false }, mut out),
+                .Visit(url) => {
+                    try { desk.browse(url)? } catch { desk.Failed { why } => out.push(.Window(.Done(why))) }
+                }
+                .GiveBack => {
+                    try { desk.Link.give_back()? } catch {
+                        desk.Failed { why } => out.push(.Window(.Done(why))),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `started` hears whether this is the instance that runs: a later one hands `link` over and leaves.
+priv fn porter_on(link: str, started: std.sync.Channel<u8>, asks: std.sync.Channel<model.Ask>, news: std.sync.Channel<model.News>, found: std.sync.Channel<str>, window: std.sync.Channel<model.News>, library: std.sync.Channel<model.Ask>, player: std.sync.Channel<model.ToPlayer>, keyring: std.sync.Channel<KeyringJob>, bell: i32) needs { desk.Bell, desk.System, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Without a socket the app still runs; it just cannot hear other instances.
+    let single: Option<desk.Single> = try {
+        match desk.Single.open(link)? {
+            .Some(s) => .Some(s),
+            .None => {
+                let _ = started.try_send(0)
+                return
+            }
+        }
+    } catch { desk.Failed { .. } => .None }
+    let _ = started.try_send(1)
+    try { desk.Link.recover()? } catch {
+        desk.Failed { why } => { let _ = window.try_send(.Done(why)) }
+    }
+    let p = Porter {}
+    let out: Vec<PorterOut> = []
+    loop {
+        let now: u64 = std.perf.now_ns() / 1_000_000
+        match asks.recv_timeout(20_000_000) {
+            .Ok(ask) => {
+                if ask is .Quit { break }
+                p.asked(move ask, now, mut out)
+            }
+            .Err(e) => { if e is .Closed { break } }
+        }
+        while found.try_recv() is .Ok(arl) { p.remembered(arl, mut out) }
+        while news.try_recv() is .Ok(n) { p.heard(move n, mut out) }
+        if single is .Some(s) {
+            while s.next() is .Some(url) { p.link(url, mut out) }
+        }
+        p.turn(now, mut out)
+        deliver(mut p, mut out, window, library, player, keyring, bell)
+    }
+    p.leave(mut out)
+    out.push(.Library(.Quit))
+    deliver(mut p, mut out, window, library, player, keyring, bell)
+    match move single {
+        .Some(s) => s.close(),
+        .None => {}
+    }
+}
+
+/// The app. A thread stuck on the network or the keyring does not keep it open after the window is closed.
+pub fn run_with_threads() -> u8 needs { ui.WindowHost, desk.Bell, desk.System, desk.Dbus, net.Http, sound.Mpv, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let bell = desk.Bell.new()
+    let lines = Lines {
+        ask: std.sync.Channel.new(0), news: std.sync.Channel.new(0), deck: std.sync.Channel.new(0)
+        told: std.sync.Channel.new(0), wants: std.sync.Channel.new(0), painted: std.sync.Channel.new(0), bell
+    }
+    let library = std.sync.Channel.new<model.Ask>(0)
+    let keyring = std.sync.Channel.new<KeyringJob>(0)
+    let lib_news = std.sync.Channel.new<model.News>(0)
+    let found = std.sync.Channel.new<str>(0)
+    let started = std.sync.Channel.new<u8>(0)
+    let porter_done = std.sync.Channel.new<u8>(0)
+    let done = std.sync.Channel.new<u8>(0)
+    // The channels go one by one: a fork cannot capture the linear `Lines` they are part of.
+    let code = run_threads(lines, lines.ask, lines.news, lines.deck, lines.told, lines.wants, lines.painted, library, keyring, lib_news, found, started, porter_done, done)
+    let Lines { ask, news, deck, told, wants, painted, bell: _ } = move lines
+    ask.release()
+    news.release()
+    deck.release()
+    told.release()
+    wants.release()
+    painted.release()
+    library.release()
+    keyring.release()
+    lib_news.release()
+    found.release()
+    started.release()
+    porter_done.release()
+    done.release()
+    code
+}
+
+priv fn run_threads(
+    lines: Lines,
+    asks: std.sync.Channel<model.Ask>,
+    window: std.sync.Channel<model.News>,
+    deck: std.sync.Channel<model.ToPlayer>,
+    told: std.sync.Channel<model.Told>,
+    wants: std.sync.Channel<Want>,
+    painted: std.sync.Channel<Painted>,
+    library: std.sync.Channel<model.Ask>,
+    keyring: std.sync.Channel<KeyringJob>,
+    lib_news: std.sync.Channel<model.News>,
+    found: std.sync.Channel<str>,
+    started: std.sync.Channel<u8>,
+    porter_done: std.sync.Channel<u8>,
+    done: std.sync.Channel<u8>,
+) -> u8 needs { ui.WindowHost, desk.Bell, desk.System, desk.Dbus, net.Http, sound.Mpv, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let bell = lines.bell
+    let link: str = ""
+    for a in std.os.args() { if a.starts_with("deezer://") { link = a.clone() } }
+    // The process's environment is not shareable between threads: each gets a copy.
+    let env = std.sys.Env.snapshot()
+    let code: u8 = 0
+    scope {
+        let porter = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } { porter_on(link, started, asks, lib_news, found, window, library, deck, keyring, bell) }
+            let _ = porter_done.try_send(0)
+        }
+        let first: u8 = started.recv() catch { std.sync.ChannelClosed => 0 }
+        if first == 1 {
+            let set = Settings.load()
+            let notifications = set.notifications
+            let _ = deck.try_send(.Curve(set.curve))
+            let _ = deck.try_send(.Even(set.even))
+            let _ = deck.try_send(.Volume(set.volume))
+            let _ = deck.try_send(.Quality(set.quality))
+            let _ = deck.try_send(.Shuffle(set.shuffle))
+            let _ = deck.try_send(.Repeat(set.repeat))
+            let _ = library.try_send(.Speak(set.lang))
+            let a = fork {
+                deezer.library_on(library, lib_news, { => () })
+                let _ = done.try_send(0)
+            }
+            let b = fork {
+                provide { std.sys.Env.Fixed(env.clone()) } { play_on(deck, told, { => desk.Bell.ring(bell) }, notifications) }
+                let _ = done.try_send(0)
+            }
+            let c = fork {
+                provide { std.sys.Env.Fixed(env.clone()) } { cover_on(wants, painted, { => desk.Bell.ring(bell) }) }
+                let _ = done.try_send(0)
+            }
+            let d = fork {
+                keyring_on(keyring, found, window, bell)
+                let _ = done.try_send(0)
+            }
+            let s = State.new(set)
+            s.restore = load_queue()
+            code = window_loop(mut s, lines)
+            let _ = asks.try_send(.Quit)
+            let _ = deck.try_send(.Quit)
+            let _ = keyring.try_send(.Stop)
+            wants.close()
+            // The porter gives `deezer://` back, which takes a few calls to xdg-mime.
+            if porter_done.recv_timeout(15_000_000_000) is .Err(_) { std.sys.Process.exit(code) }
+            let until: u64 = std.perf.now_ns() + 2_000_000_000
+            for _ in 0..4 {
+                let now: u64 = std.perf.now_ns()
+                if done.recv_timeout(if now < until { until - now } else { 0 }) is .Err(_) {
+                    // Settings are saved; what is left is only waiting for the network or the keyring.
+                    std.sys.Process.exit(code)
+                }
+            }
+            a.join_ok()
+            b.join_ok()
+            c.join_ok()
+            d.join_ok()
+        }
+        porter.join_ok()
+    }
+    code
+}

@@ -1,0 +1,365 @@
+/// What floats over the window: menus, the drawer and the dialog. A press outside, or Escape, closes them.
+namespace bleedzer
+
+pub fn floating(s: State, mut v: ui.View<Msg>) {
+    match s.over {
+        .Nothing | .Volume => {}
+        .Song { track, x, y } => at_point(s, mut v, x, y, 320.0, song_rows(s, track)) { mut v => song_menu(s, mut v, track) }
+        .AddTo { what, x, y } => at_point(s, mut v, x, y, 320.0, std.num.min(s.own_lists().len(), 8) + 1) { mut v => add_menu(s, mut v, what) }
+        .Profile => layer(mut v, s.look, false, .End, .Start, ui.Insets { left: 0.0, top: 68.0, right: 16.0, bottom: 0.0 }) { mut v => sheet(mut v, s.look, 320.0, 24.0) { mut v => profile(s, mut v) } }
+        .Audio => layer(mut v, s.look, false, .End, .End, ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: BAR_H + 8.0 }) { mut v => sheet(mut v, s.look, 320.0, 24.0) { mut v => audio(s, mut v) } }
+        .NewList => layer(mut v, s.look, true, .Center, .Center, ui.Insets.all(24.0)) { mut v => sheet(mut v, s.look, 640.0, 24.0) { mut v => new_list(s, mut v) } }
+        .PageMenu { x, y } => at_point(s, mut v, x, y, 320.0, page_rows(s)) { mut v => page_menu(s, mut v, x, y) }
+        .DeleteList { id, name } => layer(mut v, s.look, true, .Center, .Center, ui.Insets.all(24.0)) { mut v => sheet(mut v, s.look, 440.0, 24.0) { mut v => delete_list(mut v, s.look, id, name) } }
+        .PinMenu { place, x, y } => {
+            if y == 0.0 { at_point(s, mut v, x, y, 320.0, 1) { mut v => pin_menu(s, mut v, place) }; return }
+            // Beside its button, over the page.
+            let top = std.num.clamp(y - 45.0, 8.0, std.num.max(s.height - 70.0, 8.0))
+            layer(mut v, s.look, false, .Start, .Start, ui.Insets { left: x + 28.0, top, right: 0.0, bottom: 0.0 }) { mut v => sheet(mut v, s.look, 320.0, 16.0) { mut v => pin_menu(s, mut v, place) } }
+        }
+        .Bell => layer(mut v, s.look, false, .End, .Start, ui.Insets { left: 0.0, top: 68.0, right: 16.0, bottom: 0.0 }) { mut v => sheet(mut v, s.look, 320.0, 24.0) { mut v => bell(s, mut v) } }
+        .Theme => layer(mut v, s.look, true, .Center, .Center, ui.Insets.all(24.0)) { mut v => sheet(mut v, s.look, 440.0, 24.0) { mut v => theme(s, mut v) } }
+        .Pick { country } => layer(mut v, s.look, true, .Center, .Center, ui.Insets.all(24.0)) { mut v => sheet(mut v, s.look, 440.0, 24.0) { mut v => pick(s, mut v, country) } }
+        .Options { of, x, y } => {
+            let all = options_of(s, of)
+            at_point(s, mut v, x, y, FIELD_W, all.len()) { mut v => for i in 0..all.len() { option(mut v, s.look, "o$i", all[i].0, all[i].1, .Opted { of, at: i }) } }
+        }
+        .DropDevice { id, name } => layer(mut v, s.look, true, .Center, .Center, ui.Insets.all(24.0)) { mut v => sheet(mut v, s.look, 440.0, 24.0) { mut v => drop_device(mut v, s.look, id, name) } }
+        .Quick => layer(mut v, s.look, true, .Start, .Start, ui.Insets { left: s.side_w(), top: 0.0, right: 0.0, bottom: BAR_H }) { mut v => quick(s, mut v) }
+    }
+    if s.over is .Nothing && s.panel == .Closed && !s.suggestions.is_empty() { suggestions(s, mut v) }
+}
+
+/// Covers the window, dimmed or not, and closes at a press.
+priv fn layer(mut v: ui.View<Msg>, look: Look, dim: bool, across: ui.Align, down: ui.Justify, pad: ui.Insets, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { overlay: true, bg: .Some(if dim { shade() } else { ui.Color.clear() }) })
+    v.col("over", ui.Box { h: .Fill, align: across, justify: down, style: st, pad }) { mut v =>
+        v.on_click(.Over(.Nothing))
+        v.describe_click_label(look.tr("Close"))
+        v.key(.Escape, ui.Mods {}, .Escape)
+        body(mut v)
+    }
+}
+
+/// The box things are in; a press on it is not a press outside.
+priv fn sheet(mut v: ui.View<Msg>, look: Look, w: f32, radius: f32, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(look.surface), radius, border_w: 1.0, border: .Some(look.line), clip_children: true })
+    v.col("sheet", ui.Box { w: .Fixed { pt: w }, style: st, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.on_click(.Nothing)
+        body(mut v)
+    }
+}
+
+priv const LINE_H: f32 = 40.0
+
+/// Beside the point that asked for it, and inside the window. No point: in the middle.
+priv fn at_point(s: State, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, lines: u64, body: (mut ui.View<Msg>) -> ()) {
+    let h = lines.to_f32() * LINE_H + 18.0
+    let left = if x == 0.0 { (s.width - w) / 2.0 } else { std.num.max(std.num.min(x - w / 2.0, s.width - w - 12.0), 12.0) }
+    let top = if y == 0.0 { (s.height - h) / 2.0 } else if y + h > s.height - 12.0 { std.num.max(y - 36.0 - h, 12.0) } else { y + 4.0 }
+    layer(mut v, s.look, false, .Start, .Start, ui.Insets { left, top, right: 0.0, bottom: 0.0 }) { mut v => sheet(mut v, s.look, w, 16.0) { mut v => body(mut v) } }
+}
+
+priv fn line_of(mut v: ui.View<Msg>, look: Look, key: str, label: str, icon: Icon, move msg: Msg) {
+    let st = v.style(hit_style(look, .None, 10.0))
+    v.row(key, ui.Box { h: .Fixed { pt: LINE_H }, align: .Center, gap: 12.0, style: st, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        draw_icon(mut v, "i", icon, 18.0, look.ink)
+        one(mut v, "t", label, look.ink, 14.0)
+    }
+}
+
+/// One of the values of a setting, ticked when it is the one it has.
+priv fn option(mut v: ui.View<Msg>, look: Look, key: str, label: str, here: bool, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed { pt: LINE_H }, align: .Center, gap: 8.0, style: v.style(hit_style(look, .None, 10.0)), pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        v.describe_radio(here)
+        one_in(mut v, "t", label, look.ink, 14.0, if here { SEMI } else { REGULAR })
+        if here { draw_icon(mut v, "i", .Check, 16.0, look.ember) }
+    }
+}
+
+/// Under the search field, which keeps the focus.
+priv fn suggestions(s: State, mut v: ui.View<Msg>) {
+    v.col("under", ui.Box { h: .Fill }) { mut v =>
+        // A field that is covered loses the focus: what closes at a press starts below it.
+        v.spacer("strip", .Fill, .Fixed { pt: TOP_H - 12.0 })
+        layer(mut v, s.look, false, .Start, .Start, ui.Insets { left: s.side_w() + 16.0, top: 0.0, right: 0.0, bottom: 0.0 }) { mut v =>
+            sheet(mut v, s.look, s.search_w(), 16.0) { mut v =>
+                for i in 0..s.suggestions.len() { line_of(mut v, s.look, "s$i", s.suggestions[i], .Search, .Suggestion(s.suggestions[i].clone())) }
+            }
+        }
+    }
+}
+
+priv fn song_rows(s: State, t: model.Track) -> u64 {
+    if !t.stream.is_empty() { return 2 }
+    let links = (if t.artists.is_empty() { 0 } else { 1 }) + (if t.album_id.is_empty() { 0 } else { 1 })
+    4 + links + (if deezer.song_link(t.id).is_empty() { 0 } else { 1 }) + (if s.account.is_some() { 3 } else { 0 }) + (if s.removable(t).is_some() { 1 } else { 0 })
+}
+
+priv fn song_menu(s: State, mut v: ui.View<Msg>, t: model.Track) {
+    line_of(mut v, s.look, "next", s.look.tr("Play right after this"), .Then, .PlayNext(t.clone()))
+    line_of(mut v, s.look, "queue", s.look.tr("Add to queue"), .Queue, .Enqueue(t.clone()))
+    if !t.stream.is_empty() { return }
+    line_of(mut v, s.look, "mix", s.look.tr("Start the song mix"), .Flow, .PlayPlace(.Mix("track:${t.id}")))
+    if s.account.is_some() {
+        line_of(mut v, s.look, "love", if t.loved { s.look.tr("Remove from my favorites") } else { s.look.tr("Add to my favorites") }, if t.loved { .HeartFull } else { .Heart }, .Love { track: t.id.clone(), on: !t.loved })
+        let (x, y): (f32, f32) = if s.over is .Song { x, y, .. } { (x, y) } else { (0.0, 0.0) }
+        line_of(mut v, s.look, "add", s.look.tr("Add to playlist…"), .Plus, .Over(.AddTo { what: .Song(t.clone()), x, y }))
+        line_of(mut v, s.look, "dislike", s.look.tr("Not interested"), .Close, .Dislike(t.id.clone()))
+    }
+    if s.removable(t) is .Some(list) { line_of(mut v, s.look, "drop", s.look.tr("Remove from this playlist"), .Close, .RemoveFrom { playlist: list.clone(), track: t.id.clone() }) }
+    line_of(mut v, s.look, "sing", s.look.tr("Play with lyrics"), .Mic, .Sing(t.clone()))
+    if !t.artists.is_empty() { line_of(mut v, s.look, "artist", s.look.tr("Go to artist"), .Artist, .Nav(.Artist(t.artists[0].id.clone()))) }
+    if !t.album_id.is_empty() { line_of(mut v, s.look, "album", s.look.tr("Go to album"), .Album, .Nav(.Album(t.album_id.clone()))) }
+    let link = deezer.song_link(t.id)
+    if !link.is_empty() { line_of(mut v, s.look, "link", s.look.tr("Copy link"), .Link, .Copy(link)) }
+}
+
+priv fn State.own_lists(s: State) -> Vec<model.Playlist> { [p.clone() for p in s.mine if p.mine] }
+
+priv fn add_menu(s: State, mut v: ui.View<Msg>, what: Adding) {
+    line_of(mut v, s.look, "new", s.look.tr("Create a playlist"), .Plus, .ListOf(what.clone()))
+    let own = s.own_lists()
+    v.scroll("lists", ui.Box { h: .Fixed { pt: std.num.min(own.len(), 8).to_f32() * LINE_H } }) { mut v =>
+        for i in 0..own.len() { line_of(mut v, s.look, "l$i", own[i].title, .Grid, .Add { what: what.clone(), to: .List(own[i].id.clone()) }) }
+    }
+}
+
+priv fn profile(s: State, mut v: ui.View<Msg>) {
+    let .Some(a) = s.account else { return }
+    v.row("who", ui.Box { h: .Fixed { pt: 64.0 }, align: .Center, gap: 12.0, style: v.style(hit_style(s.look, .None, 16.0)), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.Nav(.Profile("")))
+        v.describe_click_label(s.look.tr("Your profile"))
+        face(s, mut v, a, 40.0)
+        v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+            one_in(mut v, "n", a.name, s.look.ink, 15.0, SEMI)
+            one(mut v, "p", a.plan, s.look.muted, 13.0)
+        }
+        draw_icon(mut v, "go", .Right, 18.0, s.look.muted)
+    }
+    rule(mut v, s.look, "edge")
+    line_of(mut v, s.look, "loved", s.look.tr("Favorite songs"), .Heart, .Nav(.Loved))
+    line_of(mut v, s.look, "set", s.look.tr("Settings"), .Gear, .Nav(.Account))
+    line_of(mut v, s.look, "taste", s.look.tr("Manage recommendations"), .Sliders, .Nav(.Taste { artists: false, out: false }))
+    line_of(mut v, s.look, "theme", s.look.tr("Theme and color"), .Compass, .Over(.Theme))
+    line_of(mut v, s.look, "out", s.look.tr("Log out"), .Close, .SignOut)
+}
+
+priv const NOTICE_H: f32 = 92.0
+
+priv fn bell(s: State, mut v: ui.View<Msg>) {
+    v.row("t", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => title(mut v, s.look, "t", s.look.tr("Notifications"), 20.0) }
+    if s.notices.is_empty() {
+        v.row("none", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => say(mut v, "t", s.look.tr("You have no notifications."), s.look.muted, 14.0) }
+        return
+    }
+    let room = std.num.max(s.height - BAR_H - 150.0, NOTICE_H)
+    v.scroll("rows", ui.Box { h: .Fixed { pt: std.num.min(s.notices.len().to_f32() * NOTICE_H, room) } }) { mut v =>
+        for i in 0..s.notices.len() {
+            let n = s.notices[i].clone()
+            v.row_ix(i, ui.Box { h: .Fixed { pt: NOTICE_H }, align: .Center, gap: 12.0, style: v.style(hit_style(s.look, .None, 12.0)), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.on_click(.NoticeOpen(n.id.clone()))
+                cover(s, mut v, "c", n.cover, THUMB, 56.0, 8.0)
+                v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+                    v.row("n", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        if !n.read { v.rect("new", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: v.style(ui.Style { bg: .Some(s.look.accent), radius: 5.0 }) }) }
+                        one_in(mut v, "t", n.title, s.look.ink, 15.0, SEMI)
+                    }
+                    if !n.text.is_empty() {
+                        let lines: f32 = if v.measure_text(n.text, ui.Font.sized(13.0, REGULAR)) > 216.0 { 2.0 } else { 1.0 }
+                        v.text_box("s", n.text, .Fill, .Fixed { pt: lines * 18.0 }, text_style(mut v, s.look.muted, 13.0, REGULAR))
+                    }
+                    if !n.foot.is_empty() { one(mut v, "f", n.foot.upper(), s.look.muted, 11.0) }
+                }
+            }
+            if !n.read { v.on_input { move ev => if ev.kind is .Move { .Send(.NoticeSeen(n.id.clone())) } else { .Pass } } }
+        }
+    }
+}
+
+priv fn theme(s: State, mut v: ui.View<Msg>) {
+    v.col("in", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.row("t", ui.Box { align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            one_in(mut v, "t", s.look.tr("App theme and color"), s.look.ink, 20.0, BOLD)
+            icon_button(mut v, s.look, "close", s.look.tr("Close"), .Close, s.look.ink, .Over(.Nothing))
+        }
+        part(mut v, s.look, "p1", s.look.fill("Color: {}", [s.look.tr(s.tone.names().1)]))
+        for r in 0..2 {
+            v.row_at("tones", r, ui.Box { gap: 12.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                for i in r * 6..std.num.min(r * 6 + 6, TONES.len()) { swatch(s, mut v, i, TONES[i]) }
+            }
+        }
+        part(mut v, s.look, "p2", s.look.tr("Theme"))
+        choice(mut v, s.look, "dark", s.look.tr("Dark"), "", !s.look.light, .Light(false))
+        if s.tone.only_dark() {
+            v.row("only", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, "t", s.look.tr("This color has no light theme."), s.look.muted, 13.0) }
+        } else {
+            choice(mut v, s.look, "light", s.look.tr("Light"), "", s.look.light, .Light(true))
+        }
+    }
+}
+
+/// A disc of the colour, or of its two, ringed when it is the one in use.
+priv fn swatch(s: State, mut v: ui.View<Msg>, i: u64, t: Tone) {
+    let here = t == s.tone
+    let ring = ui.Style { border: .Some(if here { s.look.ink } else { ui.Color.clear() }), ..hit_style(s.look, .None, 22.0) }
+    v.row_ix(i, ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: v.style(ring) }) { mut v =>
+        v.on_click(.Paint(t))
+        v.describe_click_label(s.look.tr(t.names().1))
+        v.describe_radio(here)
+        let (a, b) = t.sample()
+        v.canvas_static("c", ui.Size { w: 32.0, h: 32.0 }) { mut c =>
+            // Half a disc is an arc as wide as its radius.
+            let middle = ui.canvas.Pt.new(16.0, 16.0)
+            c.arc(middle, 8.0, 2.3562, 5.4978, ui.canvas.StrokeStyle { width: 16.0, ink: ui.Color.from_rgb(a, 1.0) })
+            c.arc(middle, 8.0, -0.7854, 2.3562, ui.canvas.StrokeStyle { width: 16.0, ink: ui.Color.from_rgb(b, 1.0) })
+        }
+    }
+}
+
+/// One of a few, with its round mark.
+priv fn choice(mut v: ui.View<Msg>, look: Look, key: str, name: str, more: str, here: bool, move msg: Msg) {
+    let st = v.style(hit_style(look, .None, 10.0))
+    v.row(key, ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 12.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        v.describe_radio(here)
+        let ring = v.style(ui.Style { radius: 9.0, border_w: 2.0, border: .Some(if here { look.accent } else { look.muted }) })
+        v.row("r", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: ring }) { mut v =>
+            if here { v.rect("d", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(look.accent), radius: 4.0 }) }) }
+        }
+        one(mut v, "t", name, look.ink, 14.0)
+        if !more.is_empty() { say(mut v, "m", more, look.muted, 13.0) }
+    }
+}
+
+priv fn audio(s: State, mut v: ui.View<Msg>) {
+    v.row("t", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => title(mut v, s.look, "t", s.look.tr("Sound quality"), 15.0) }
+    choice(mut v, s.look, "low", s.look.tr("Standard"), "128 kb/s", s.quality == .Mp3_128, .Quality(.Mp3_128))
+    choice(mut v, s.look, "mid", s.look.tr("High"), "320 kb/s", s.quality == .Mp3_320, .Quality(.Mp3_320))
+    choice(mut v, s.look, "high", s.look.tr("High fidelity"), "FLAC", s.quality == .Flac, .Quality(.Flac))
+    v.row("note", ui.Box { pad: ui.Insets.all(8.0) }) { mut v => say(mut v, "t", s.look.tr("Applies from the next song, as far as your plan allows."), s.look.muted, 12.0) }
+}
+
+priv fn part(mut v: ui.View<Msg>, look: Look, key: str, name: str) {
+    v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, align: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v => one_in(mut v, "t", name, look.muted, 12.0, SEMI) }
+}
+
+/// What is set, what it does, and its control.
+priv fn setting(mut v: ui.View<Msg>, look: Look, key: str, name: str, more: str, control: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: if more.is_empty() { 44.0 } else { 54.0 } }, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+            one(mut v, "n", name, look.ink, 14.0)
+            if !more.is_empty() { one(mut v, "m", more, look.muted, 12.0) }
+        }
+        control(mut v)
+    }
+}
+
+priv fn toggle(mut v: ui.View<Msg>, look: Look, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { look.accent } else { look.line }), radius: 11.0, border_w: 2.0, border: .Some(ui.Color.clear()), pressed_border: .Some(look.ink) })
+    v.row("on", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: if on { .End } else { .Start }, style: st, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        v.describe_click_label(label)
+        v.describe_switch(on)
+        v.rect("k", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: v.style(ui.Style { bg: .Some(if on { look.on } else { white() }), radius: 7.0 }) })
+    }
+}
+
+priv fn new_list(s: State, mut v: ui.View<Msg>) {
+    v.col("in", ui.Box { gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("t", ui.Box { align: .Center }) { mut v =>
+            title(mut v, s.look, "t", if s.list_id.is_empty() { s.look.tr("Create playlist") } else { s.look.tr("Edit playlist") }, 20.0)
+            v.spacer("air", .Fill, .Fixed { pt: 1.0 })
+            icon_button(mut v, s.look, "close", s.look.tr("Close"), .Close, s.look.ink, .Over(.Nothing))
+        }
+        let name = field_style(mut v, s.look, s.list_name.is_empty())
+        v.field("name", s.look.tr("Playlist name"), s.list_name, ui.FieldSpec { h: .Fixed { pt: 44.0 }, style: name }) { move t => .ListName(t) }
+        v.on_key(.Enter, ui.Mods {}, .MakeList)
+        let about = field_style(mut v, s.look, s.list_about.is_empty())
+        v.field("about", s.look.tr("Description (optional)"), s.list_about, ui.FieldSpec { h: .Fixed { pt: 44.0 }, style: about }) { move t => .ListAbout(t) }
+        v.on_key(.Enter, ui.Mods {}, .MakeList)
+        v.col("kinds", ui.Box {}) { mut v =>
+            choice(mut v, s.look, "open", s.look.tr("Public"), "", s.list_kind == 0, .ListKind(0))
+            choice(mut v, s.look, "closed", s.look.tr("Private"), "", s.list_kind == 1, .ListKind(1))
+            choice(mut v, s.look, "shared", s.look.tr("Let others add songs"), "", s.list_kind == 2, .ListKind(2))
+        }
+        v.row("acts", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            word_button(mut v, s.look, "no", s.look.tr("Cancel"), false, .Over(.Nothing))
+            word_button(mut v, s.look, "yes", if s.list_id.is_empty() { s.look.tr("Create") } else { s.look.tr("Save") }, !s.list_name.trim().is_empty(), .MakeList)
+        }
+    }
+}
+
+priv fn pin_menu(s: State, mut v: ui.View<Msg>, place: model.Place) {
+    line_of(mut v, s.look, "unpin", s.look.tr("Unpin from sidebar"), .Unpin, .Unpin(place.clone()))
+}
+
+/// How many lines `page_menu` has.
+priv fn page_rows(s: State) -> u64 {
+    let .Some(p) = s.page else { return 0 }
+    let songs: u64 = if p.tracks.is_empty() { 0 } else if s.account.is_some() && !(p.place is .Show(_)) { 3 } else { 2 }
+    songs + (if deezer.link_to(p.place).is_empty() { 0 } else { 1 }) + (if p.mine { 2 } else { 0 })
+}
+
+priv fn page_menu(s: State, mut v: ui.View<Msg>, x: f32, y: f32) {
+    let .Some(p) = s.page else { return }
+    if !p.tracks.is_empty() {
+        line_of(mut v, s.look, "next", s.look.tr("Play right after this"), .Then, .Add { what: .Page, to: .Next })
+        line_of(mut v, s.look, "queue", s.look.tr("Add to queue"), .Queue, .Add { what: .Page, to: .Last })
+        if s.account.is_some() && !(p.place is .Show(_)) { line_of(mut v, s.look, "add", s.look.tr("Add to playlist…"), .Plus, .Over(.AddTo { what: .Page, x, y })) }
+    }
+    let link = deezer.link_to(p.place)
+    if !link.is_empty() { line_of(mut v, s.look, "link", s.look.tr("Copy link"), .Link, .Copy(link)) }
+    if !p.mine { return }
+    let .Playlist(id) = p.place else { return }
+    line_of(mut v, s.look, "edit", s.look.tr("Edit playlist"), .Sliders, .EditList)
+    line_of(mut v, s.look, "delete", s.look.tr("Delete playlist"), .Close, .Over(.DeleteList { id: id.clone(), name: p.title.clone() }))
+}
+
+priv fn delete_list(mut v: ui.View<Msg>, look: Look, id: str, name: str) {
+    v.col("in", ui.Box { gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        title(mut v, look, "t", look.tr("Delete playlist"), 20.0)
+        say(mut v, "m", look.fill("“{}” will be deleted forever.", [name.clone()]), look.muted, 14.0)
+        v.row("acts", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            word_button(mut v, look, "no", look.tr("Cancel"), false, .Over(.Nothing))
+            word_button(mut v, look, "yes", look.tr("Delete"), true, .DeleteList(id.clone()))
+        }
+    }
+}
+
+priv fn quick(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(s.look.surface), clip_children: true })
+    v.col("quick", ui.Box { w: .Fixed { pt: 450.0 }, h: .Fill, gap: 16.0, style: st, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.on_click(.Nothing)
+        v.row("t", ui.Box { align: .Center }) { mut v =>
+            one_in(mut v, "t", s.look.tr("Customize quick access"), s.look.ink, 18.0, BOLD)
+            icon_button(mut v, s.look, "close", s.look.tr("Close"), .Close, s.look.ink, .Over(.Nothing))
+        }
+        v.row("kinds", ui.Box { gap: 8.0 }) { mut v =>
+            chip(mut v, s.look, "lists", s.look.tr("Playlists"), s.quick_tab == 0, .QuickTab(0))
+            chip(mut v, s.look, "albums", s.look.tr("Albums"), s.quick_tab == 1, .QuickTab(1))
+            chip(mut v, s.look, "artists", s.look.tr("Artists"), s.quick_tab == 2, .QuickTab(2))
+        }
+        let cards = s.quick_cards()
+        if cards.is_empty() { say(mut v, "none", s.look.tr("Nothing here yet."), s.look.muted, 14.0) }
+        v.scroll("rows", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..cards.len() {
+                let c = cards[i].clone()
+                let on = s.pinned(c.place)
+                let row = v.style(hit_style(s.look, .None, 10.0))
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, gap: 12.0, style: row, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    v.on_click(.Pin(c.clone()))
+                    v.describe_switch(on)
+                    pin_art(s, mut v, c)
+                    v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                        one_in(mut v, "t", c.title, s.look.ink, 15.0, SEMI)
+                        if !c.sub.is_empty() { one(mut v, "s", c.sub, s.look.muted, 13.0) }
+                    }
+                    draw_icon(mut v, "i", if on { .Check } else { .Plus }, 20.0, if on { s.look.ember } else { s.look.ink })
+                }
+            }
+        }
+    }
+}

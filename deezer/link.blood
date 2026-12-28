@@ -1,0 +1,75 @@
+/// Addresses of Deezer's that a person may paste.
+namespace deezer
+
+/// What a link points at: a place, a song (its album has to be asked for) or a short link to follow.
+@derive(Eq, Show)
+pub enum Linked { To(model.Place), Song(str), Short(str) }
+
+priv fn digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c < 48 || c > 57 { return false }
+    }
+    s.len() > 0
+}
+
+/// Reads `link` without touching the network. Only exact Deezer hosts count, over https or with no scheme.
+pub fn link_of(link: str) -> Option<Linked> {
+    let text = link.trim().clone()
+    let rest = after(text, "https://") ?? text.clone()
+    if rest.contains(" ") || rest.contains("://") { return .None }
+    let path = rest.split("?")[0].split("#")[0].clone()
+    let parts = path.split("/")
+    if parts.len() > 1 && parts[parts.len() - 1] == "" { let _ = parts.pop() catch { NotFound {} => return .None } }
+    if parts.len() < 2 { return .None }
+    let host = parts[0].clone()
+    if host == "link.deezer.com" || host == "deezer.page.link" || host == "dzr.page.link" { return .Some(.Short("https://$rest")) }
+    if host != "www.deezer.com" && host != "deezer.com" { return .None }
+    // "/es/album/1": the language comes first.
+    let at: u64 = if parts.len() == 4 && parts[1].len() == 2 { 2 } else { 1 }
+    if parts.len() != at + 2 || !digits(parts[at + 1]) { return .None }
+    let id = parts[at + 1].clone()
+    match parts[at] {
+        "track" => .Some(.Song(id)),
+        "album" => .Some(.To(.Album(id))),
+        "artist" => .Some(.To(.Artist(id))),
+        "playlist" => .Some(.To(.Playlist(id))),
+        "show" => .Some(.To(.Show(id))),
+        _ => .None,
+    }
+}
+
+/// The address of a place on Deezer's web, or "".
+pub fn link_to(p: model.Place) -> str {
+    let (kind, id) = match p { .Album(id) => ("album", id.clone()), .Artist(id) => ("artist", id.clone()), .Playlist(id) => ("playlist", id.clone()), .Show(id) => ("show", id.clone()), _ => ("", "") }
+    if digits(id) { "https://www.deezer.com/$kind/$id" } else { "" }
+}
+
+/// The same of a song; one the person uploaded has none.
+pub fn song_link(id: str) -> str { if digits(id) { "https://www.deezer.com/track/$id" } else { "" } }
+
+priv fn nowhere() -> Failed { Failed { why: "That link doesn't lead to anything on Deezer" } }
+
+/// The place a link leads to; a song leads to its album. Short links are asked for bare: no cookies, no session.
+pub fn Session.follow(mut s: Session, link: str) -> model.Place needs { net.Http } fails { Failed } {
+    let at = link_of(link)
+    // A short link may hop to another before the real address.
+    for _ in 0..4 {
+        let .Some(found) = at else { break }
+        match found {
+            .To(place) => return place.clone(),
+            .Song(id) => {
+                let r = s.call("song.getListData", "{\"sng_ids\":[${quoted(id)}]}")?
+                let albums = all(r, "data", { d => text(d, "ALB_ID") })
+                if albums.len() == 0 || !digits(albums[0]) { break }
+                return .Album(albums[0].clone())
+            }
+            .Short(url) => {
+                // A header of our own keeps `net` from following: only an address that reads as Deezer's is used.
+                let res = exchange(net.Request { url: url.clone(), headers: [("Accept", "text/html")] })?
+                at = link_of(res.location)
+            }
+        }
+    }
+    fail nowhere()
+}

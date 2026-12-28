@@ -1,0 +1,37 @@
+/// The language of the interface. The code says everything in English, and that text is the key of its translation.
+namespace model
+
+@derive(Copy, Eq, Show)
+pub enum Lang { En, Es }
+
+pub const LANGS: [Lang; 2] = [.En, .Es]
+
+/// As Deezer, the system and the settings name it, and as its speakers do.
+pub fn Lang.names(l: Lang) -> (str, str) {
+    match l { .En => ("en", "English"), .Es => ("es", "Español") }
+}
+
+/// From a code or a locale: "es", "es_ES.UTF-8". English when there is no translation.
+pub fn lang_named(code: str) -> Lang {
+    for l in LANGS {
+        let own = l.names().0
+        if code == own || code.starts_with("${own}_") || code.starts_with("$own.") { return l }
+    }
+    .En
+}
+
+/// `en` in this language; as it is when nobody has translated it.
+pub fn Lang.tr(l: Lang, en: str) -> str {
+    match l { .En => en.clone(), .Es => spanish(en) }
+}
+
+/// The same for a text with holes: each "{}" takes the next of `with`.
+pub fn Lang.fill(l: Lang, en: str, with: [str]) -> str {
+    let parts = l.tr(en).split("{}")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        out.push(if i <= with.len() { with[i - 1] } else { "{}" })
+        out.push(parts[i])
+    }
+    out
+}

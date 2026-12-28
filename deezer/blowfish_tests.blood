@@ -1,0 +1,70 @@
+namespace deezer
+
+priv fn hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn agrees(key: str, plain: str, sealed: str) -> bool {
+    let c = Cipher.new(hex(key))
+    let p = hex(plain)
+    let s = hex(sealed)
+    let a = c.encrypt(word_at(p, 0), word_at(p, 4))
+    let b = c.decrypt(word_at(s, 0), word_at(s, 4))
+    a.0 == word_at(s, 0) && a.1 == word_at(s, 4) && b.0 == word_at(p, 0) && b.1 == word_at(p, 4)
+}
+
+test "published Blowfish vectors" {
+    assert agrees("0000000000000000", "0000000000000000", "4ef997456198dd78")
+    assert agrees("ffffffffffffffff", "ffffffffffffffff", "51866fd5b85ecb8a")
+    assert agrees("3000000000000000", "1000000000000001", "7d856f9a613063f2")
+    assert agrees("0123456789abcdef", "1111111111111111", "61f9c3802281b096")
+}
+
+test "CBC with the fixed IV, as openssl seals it" {
+    let out = std.bytes.Bytes.new()
+    Cipher.new(hex("000102030405060708090a0b0c0d0e0f")).unchain(hex("115898367f1c3d14b8673872cfc3ab61"), mut out)
+    assert (out.to_str() ?? "") == "made-up stripe!!"
+}
+
+test "a track's key mixes its id with the secret" {
+    let key = track_key("3135556", "0123456789abcdef")
+    let want: [u8; 16] = [59, 105, 49, 52, 56, 107, 109, 99, 109, 102, 98, 100, 102, 110, 48, 110]
+    for i in 0..16 { assert key[i] == want[i] }
+}
+
+/// CBC sealing with the fixed IV, to make a striped stream.
+priv fn seal(c: Cipher, data: [u8], mut out: std.bytes.Bytes) {
+    let l: u32 = 0x00010203
+    let r: u32 = 0x04050607
+    for i in 0..data.len() / 8 {
+        let got = c.encrypt(word_at(data, i * 8) ^ l, word_at(data, i * 8 + 4) ^ r)
+        l = got.0
+        r = got.1
+        out.push_u32_be(l)
+        out.push_u32_be(r)
+    }
+}
+
+test "stripes come out whole whatever the size of the pieces" {
+    let c = Cipher.new("a made-up key!!!")
+    let plain = std.bytes.Bytes.new()
+    for i in 0..2048 * 7 + 100 { plain.push_byte((i % 251).to_u8()) }
+    let sent = std.bytes.Bytes.new()
+    for n in 0..8 {
+        let to = if n == 7 { plain.len() } else { (n + 1) * 2048 }
+        let block = plain.view_range(n * 2048, to)
+        if n < 7 && n % 3 == 0 { seal(c, block, mut sent) } else { sent.push_bytes(block) }
+    }
+    let sizes: [u64; 6] = [1, 7, 2047, 2049, 4096, 33]
+    let stripe = Stripe { pending: std.bytes.Bytes.new() }
+    stripe.cipher.push(Cipher.new("a made-up key!!!"))
+    let got = std.bytes.Bytes.new()
+    loop (at: u64 = 0, turn: u64 = 0) {
+        if at == sent.len() { break }
+        let left = sent.len() - at
+        let n = if sizes[turn % 6] < left { sizes[turn % 6] } else { left }
+        Stripe.feed(mut stripe, sent.view_range(at, at + n), mut got)
+        continue(at + n, turn + 1)
+    }
+    Stripe.flush(mut stripe, mut got)
+    assert got.len() == plain.len()
+    for i in 0..plain.len() { assert got.byte(i) == plain.byte(i) }
+}

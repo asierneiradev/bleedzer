@@ -1,0 +1,81 @@
+/// The browser sign-in: when `deezer://` is ours, and which links count. No I/O.
+namespace bleedzer
+
+priv const SIGN_IN_MS: u64 = 600_000
+priv const AUTOLOG: str = "deezer://autolog/"
+
+pub enum SignInEffect {
+    /// Make `deezer://` ours; answer with `SignIn.taken`.
+    Take
+    /// Open the sign-in page; answer with `SignIn.opened`.
+    Browse
+    GiveBack
+    /// The `arl` the browser came back with. Never show or log it.
+    Use(str)
+    /// Why the sign-in ended, for the person.
+    Fail(str)
+}
+
+@derive(Copy)
+pub struct SignIn { priv since_ms: Option<u64> = .None }
+
+pub fn SignIn.pending(s: SignIn) -> bool { s.since_ms.is_some() }
+
+/// Pressing again while waiting opens the page once more.
+pub fn SignIn.begin(mut s: SignIn, now_ms: u64, mut out: Vec<SignInEffect>) {
+    out.push(if s.pending() { .Browse } else { .Take })
+    s.since_ms = .Some(now_ms)
+}
+
+pub fn SignIn.taken(mut s: SignIn, ok: bool, mut out: Vec<SignInEffect>) {
+    if !s.pending() { return }
+    if ok {
+        out.push(.Browse)
+    } else {
+        // Without the link ours the browser could hand the session to another app.
+        s.since_ms = .None
+        out.push(.Fail("Cannot receive the reply from the browser. Paste your arl to sign in."))
+    }
+}
+
+pub fn SignIn.opened(mut s: SignIn, ok: bool, mut out: Vec<SignInEffect>) {
+    if ok || !s.pending() { return }
+    s.end(mut out)
+    out.push(.Fail("Could not open the browser. Paste your arl to sign in."))
+}
+
+/// Gives the link back, on cancel and on exit.
+pub fn SignIn.end(mut s: SignIn, mut out: Vec<SignInEffect>) {
+    if !s.pending() { return }
+    s.since_ms = .None
+    out.push(.GiveBack)
+}
+
+pub fn SignIn.tick(mut s: SignIn, now_ms: u64, mut out: Vec<SignInEffect>) {
+    let .Some(since) = s.since_ms else { return }
+    if now_ms < since + SIGN_IN_MS { return }
+    s.end(mut out)
+    out.push(.Fail("Sign-in timed out. Try again."))
+}
+
+/// A link that arrives without a sign-in under way could put the person in a stranger's account.
+pub fn SignIn.link(mut s: SignIn, url: str, mut out: Vec<SignInEffect>) {
+    if !s.pending() { return }
+    let .Some(arl) = autolog_arl(url) else { return }
+    s.end(mut out)
+    out.push(.Use(arl))
+}
+
+/// The `arl` of a `deezer://autolog/<arl>` link.
+pub fn autolog_arl(url: str) -> Option<str> {
+    if !url.starts_with(AUTOLOG) { return .None }
+    let arl: str = url[AUTOLOG.len()..].clone()
+    let end: u64 = arl.len()
+    if end > 0 && std.text.byte(arl, end - 1) == '/' { end -= 1 }
+    if end == 0 { return .None }
+    for i in 0..end {
+        let c = std.text.byte(arl, i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return .None }
+    }
+    .Some(arl[0..end].clone())
+}

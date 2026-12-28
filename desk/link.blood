@@ -1,0 +1,159 @@
+namespace desk
+
+/// `deezer://` is ours only while a login is under way, so that its answer never reaches another app.
+/// `take` notes who had it and makes us the default; `give_back` restores that.
+@derive(Copy)
+pub struct Link {}
+
+priv const SCHEME: str = "x-scheme-handler/deezer"
+priv const OURS: str = "bleedzer-login.desktop"
+
+/// Where `take` writes, and the environment of `xdg-mime` (`.None`: ours).
+priv struct Places { data: str, config: str, state: str, env: Option<Vec<str>> }
+
+priv fn home_dir(name: str, fallback: str) -> str needs { std.sys.Env } fails { Failed } {
+    if std.sys.Env.var(name) is .Some(dir) && dir.starts_with("/") { return dir }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Failed { why: "HOME is missing" } }
+    "$home/$fallback"
+}
+
+priv fn places() -> Places needs { std.sys.Env } fails { Failed } {
+    Places {
+        data: home_dir("XDG_DATA_HOME", ".local/share")?,
+        config: home_dir("XDG_CONFIG_HOME", ".config")?,
+        state: home_dir("XDG_STATE_HOME", ".local/state")?,
+        env: .None,
+    }
+}
+
+priv fn desktop_path(p: Places) -> str { "${p.data}/applications/$OURS" }
+priv fn note_path(p: Places) -> str { "${p.state}/bleedzer/deezer-handler" }
+
+/// Makes this program the handler of `deezer://`. Call it before opening the browser.
+pub fn Link.take() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let p = places()?
+    let exe = std.sys.Process.self_path() catch { _ => fail Failed { why: "cannot tell where Bleedzer is" } }
+    take_in(p, exe)?
+}
+
+/// Returns `deezer://` to whoever had it, unless the person has given it to another meanwhile.
+pub fn Link.give_back() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } { give_back_in(places()?)? }
+
+/// For the start of the app, once it knows it is the only instance: gives back what a crash left.
+pub fn Link.recover() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } { recover_in(places()?)? }
+
+/// The `Exec` value that runs `path` with the address. A path with reserved characters is quoted (and escaped
+/// once more, as any value is) after `env`: `xdg-mime` takes the first word as it stands to see if the app exists.
+priv fn exec_line(path: str) -> str fails { Failed } {
+    let bad = path.contains("=") || path.contains("\n") || path.contains("\r") || path.contains("\t")
+    if bad { fail Failed { why: "Bleedzer is in a path that cannot be registered" } }
+    let plain = true
+    for c in [" ", "\"", "'", "\\", ">", "<", "~", "|", "&", ";", "$$", "*", "?", "#", "(", ")", "`", "%"] {
+        if path.contains(c) { plain = false }
+    }
+    if plain { return "${path} %u" }
+    let quoted = path.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$$", "\\$$")
+    "/usr/bin/env \"${quoted.replace("\\", "\\\\").replace("%", "%%")}\" %u"
+}
+
+priv fn xdg_mime(p: Places, args: [str]) -> str needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command("xdg-mime")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    if p.env is .Some(env) { cmd.env = .Some(env.clone()) }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    try { std.sys.Process.run(cmd)?.stdout.trim().clone() } catch { _ => fail Failed { why: "xdg-mime has failed" } }
+}
+
+priv fn handler(p: Places) -> str needs { std.sys.Process } fails { Failed } { xdg_mime(p, ["query", "default", SCHEME])? }
+
+priv fn take_in(p: Places, exe: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let entry = "[Desktop Entry]\nType=Application\nName=Bleedzer\nNoDisplay=true\nExec=${exec_line(exe)?}\nMimeType=$SCHEME;\n"
+    try {
+        std.sys.Fs.make_dir_all("${p.data}/applications")?
+        std.sys.write_text(desktop_path(p), entry)?
+        if !std.sys.Fs.exists(note_path(p))? {
+            let before = handler(p)?
+            std.sys.Fs.make_dir_all("${p.state}/bleedzer")?
+            std.sys.write_text(note_path(p), if before == OURS { "" } else { before })?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Failed { why: "could not set up the deezer:// link" },
+        Failed { why } => fail Failed { why },
+    }
+    let _ = xdg_mime(p, ["default", OURS, SCHEME])?
+    // A desktop's own list can take precedence: without this the login could end up elsewhere.
+    if handler(p)? != OURS {
+        give_back_in(p)?
+        fail Failed { why: "another app is keeping deezer://" }
+    }
+}
+
+priv fn give_back_in(p: Places) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    try {
+        let before = if std.sys.Fs.exists(note_path(p))? { std.sys.Fs.read_text(note_path(p))? } else { "" }
+        let list = "${p.config}/mimeapps.list"
+        // What we wrote there is what tells whether the person has chosen another since: `xdg-mime query`
+        // passes over us if the program has moved.
+        let still_ours = std.sys.Fs.exists(list)? && chosen(std.sys.Fs.read_text(list)?) == OURS
+        if !before.is_empty() && still_ours { let _ = xdg_mime(p, ["default", before.trim(), SCHEME])? }
+        forget_ours(list)?
+        for path in [desktop_path(p), note_path(p)] {
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Failed { why: "could not give back the deezer:// link" },
+        Failed { why } => fail Failed { why },
+    }
+}
+
+priv fn recover_in(p: Places) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let left = std.sys.Fs.exists(note_path(p)) ?? false
+    if left { give_back_in(p)? }
+}
+
+/// The default that the list names for the scheme, or "".
+priv fn chosen(list: str) -> str {
+    let under = false
+    for line in list.split("\n") {
+        if line.starts_with("[") { under = line.trim() == "[Default Applications]" }
+        if under && line.starts_with("$SCHEME=") {
+            for app in line[(SCHEME.len() + 1)..line.len()].clone().split(";") { return app.clone() }
+        }
+    }
+    ""
+}
+
+/// The list without our entry for the scheme; every other line as it was.
+priv fn without_ours(list: str) -> str {
+    let kept: Vec<str> = []
+    for line in list.split("\n") {
+        if !line.starts_with("$SCHEME=") {
+            kept.push(line.clone())
+            continue
+        }
+        let value = line[(SCHEME.len() + 1)..line.len()].clone()
+        let apps: Vec<str> = []
+        for app in value.split(";") {
+            if !app.is_empty() && app != OURS { apps.push(app.clone()) }
+        }
+        if !apps.is_empty() {
+            let end = if value.ends_with(";") { ";" } else { "" }
+            kept.push("$SCHEME=${std.text.join(apps, ";")}$end")
+        }
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn forget_ours(path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return }
+    let list = std.sys.Fs.read_text(path)?
+    let next = without_ours(list)
+    if next == list { return }
+    // Replace in one step, except through a symlink, which must stay one.
+    if (try std.sys.Fs.read_link(path)).is_ok() {
+        std.sys.write_text(path, next)?
+    } else {
+        std.sys.write_text("$path.bleedzer", next)?
+        std.sys.Fs.rename("$path.bleedzer", path)?
+    }
+}

@@ -1,0 +1,9 @@
+/// `bleedzer`
+namespace bleedzer
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live, sound.Mpv, ui.WindowHost, desk.Bell, desk.System, desk.Dbus } {
+        desk.System.lean()
+        run_with_threads()
+    }
+}

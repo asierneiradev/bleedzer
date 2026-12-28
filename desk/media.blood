@@ -1,0 +1,92 @@
+namespace desk
+
+/// MPRIS and notifications, on the session bus.
+// Shareable so that a forked thread can use it; a `Media` belongs to the thread that opened it.
+pub shareable extern service Dbus {
+    priv fn open(address: [u8]) -> u64 = "bd_media_open"
+    priv fn show(h: u64, id: [u8], title: [u8], album: [u8], artists: [u8], art: [u8], url: [u8], on: i32, loading: i32, at_ms: u64, total_ms: u64, volume: f32, shuffle: i32, repeat: i32) = "bd_media_show"
+    priv fn next(h: u64, mut num: u64, mut level: f32) -> i32 = "bd_media_next"
+    priv fn close(h: u64) = "bd_media_close"
+    priv fn tray_open(address: [u8]) -> u64 = "bd_tray_open"
+    priv fn tray_fd(h: u64) -> i32 = "bd_tray_fd"
+    priv fn tray_there(h: u64) -> i32 = "bd_tray_there"
+    priv fn tray_show(h: u64, title: [u8], words: [u8], on: i32, shown: i32) = "bd_tray_show"
+    priv fn tray_next(h: u64) -> i32 = "bd_tray_next"
+    priv fn tray_close(h: u64) = "bd_tray_close"
+    priv fn notify(address: [u8], title: [u8], body: [u8]) = "bd_notify"
+}
+
+/// The player as the desktop sees it: `org.mpris.MediaPlayer2.bleedzer`.
+pub linear struct Media { priv h: u64 }
+
+pub fn Media.open() -> Media needs { Dbus } fails { Failed } { media_at("")? }
+
+priv fn media_at(address: str) -> Media needs { Dbus } fails { Failed } {
+    let h = Dbus.open(std.bytes.of_str(address))
+    if h == 0 { fail Failed { why: "could not announce the player to the desktop" } }
+    Media { h }
+}
+
+priv fn flag(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+pub fn Media.show(m: Media, playing: model.Playing) needs { Dbus } {
+    let repeat: i32 = match playing.repeat {
+        .Off => 0,
+        .All => 1,
+        .One => 2,
+    }
+    let id = ""
+    let title = ""
+    let album = ""
+    let artists = ""
+    let art = ""
+    let url = ""
+    let total = playing.total_ms
+    if playing.track is .Some(t) {
+        id = t.id.clone()
+        title = t.title.clone()
+        album = t.album.clone()
+        artists = std.text.join([a.name.clone() for a in t.artists], "\n")
+        art = t.cover.clone()
+        // A negative id is a song the person uploaded: it has no page.
+        if !t.id.starts_with("-") && t.stream.is_empty() { url = "https://www.deezer.com/track/${t.id}" }
+        if total == 0 { total = t.ms }
+    }
+    Dbus.show(
+        m.h, std.bytes.of_str(id), std.bytes.of_str(title), std.bytes.of_str(album), std.bytes.of_str(artists),
+        std.bytes.of_str(art), std.bytes.of_str(url), flag(playing.on), flag(playing.loading), playing.at_ms, total,
+        playing.volume, flag(playing.shuffle), repeat,
+    )
+}
+
+/// What the desktop asked for, if anything. It serves the bus too, and never waits.
+pub fn Media.next(m: Media) -> Option<model.ToPlayer> needs { Dbus } {
+    let num: u64 = 0
+    let level: f32 = 0.0
+    match Dbus.next(m.h, mut num, mut level) {
+        1 => .Some(model.ToPlayer.Next),
+        2 => .Some(model.ToPlayer.Previous),
+        3 => .Some(model.ToPlayer.Toggle),
+        4 => .Some(model.ToPlayer.Resume),
+        5 => .Some(model.ToPlayer.Pause),
+        6 => .Some(model.ToPlayer.Seek { ms: num }),
+        7 => .Some(model.ToPlayer.Volume(level)),
+        8 => .Some(model.ToPlayer.Shuffle(num != 0)),
+        9 => .Some(model.ToPlayer.Repeat(if num == 1 { model.Repeat.All } else if num == 2 { model.Repeat.One } else { model.Repeat.Off })),
+        _ => .None,
+    }
+}
+
+pub fn Media.close(move m: Media) needs { Dbus } {
+    let Media { h } = m
+    Dbus.close(h)
+}
+
+/// A notification that takes the place of the one before.
+pub fn notify(title: str, text: str) needs { Dbus } { notify_on("", title, text) }
+
+priv fn notify_on(address: str, title: str, text: str) needs { Dbus } {
+    // Servers read the body as markup.
+    let body = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    Dbus.notify(std.bytes.of_str(address), std.bytes.of_str(title), std.bytes.of_str(body))
+}

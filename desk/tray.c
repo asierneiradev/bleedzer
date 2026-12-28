@@ -1,0 +1,291 @@
+// The tray icon (StatusNotifierItem) and its menu (com.canonical.dbusmenu) for the desk package, on sd-bus.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <systemd/sd-bus.h>
+
+#define ITEM "/StatusNotifierItem"
+#define MENU "/MenuBar"
+#define WATCHER "org.kde.StatusNotifierWatcher"
+#define SIDE 32
+#define QUEUE 16
+
+// In media.c.
+sd_bus *bd_connect(const uint8_t *address, size_t n);
+
+// The orders; the menu's items carry the same numbers.
+enum { WINDOW = 1, TOGGLE, NEXT, PREVIOUS, QUIT, LINE_A, LINE_B, LINE_C, LOVE, LOUDER, QUIETER, MUTE };
+static const int order_of[] = { WINDOW, LINE_A, TOGGLE, NEXT, PREVIOUS, LOVE, LINE_B, LOUDER, QUIETER, MUTE, LINE_C, QUIT };
+
+typedef struct {
+    sd_bus *bus;
+    bool there, shown, on;
+    char *title, *words; // the menu, a line each
+    uint32_t revision;
+    int queue[QUEUE];
+    unsigned head, count;
+} tray;
+
+static void push(tray *t, int order) {
+    if (t->count < QUEUE) t->queue[(t->head + t->count++) % QUEUE] = order;
+}
+
+// The drop of assets/icons/bleedzer-small.svg without its background, as ARGB in network order. The groove and the hole are see-through.
+static int pixmap(sd_bus_message *r) {
+    uint8_t px[SIDE * SIDE * 4] = { 0 };
+    for (int y = 0; y < SIDE; y++)
+        for (int x = 0; x < SIDE; x++) {
+            int hit = 0;
+            for (int s = 0; s < 16; s++) {
+                float fx = (float)x + ((float)(s % 4) + .5f) / 4 - SIDE / 2.f, fy = (float)y + ((float)(s / 4) + .5f) / 4 - 20.4f;
+                float r = fx * fx + fy * fy, up = 1 + fy / 19.4f; // from 0 at the tip to 1 at the middle of the disc
+                float half = 10.6f * up * (3 - up * up) / 2;
+                bool in = fy > 0 ? r < 10.6f * 10.6f : up > 0 && (fx < 0 ? -fx : fx) < half;
+                hit += in && r > 2.2f * 2.2f && (r < 5 * 5 || r > 7.2f * 7.2f);
+            }
+            uint8_t *p = px + (y * SIDE + x) * 4;
+            p[0] = (uint8_t)(hit * 255 / 16), p[1] = 255, p[2] = 61, p[3] = 61;
+        }
+    int e = sd_bus_message_open_container(r, 'a', "(iiay)");
+    if (e >= 0) e = sd_bus_message_open_container(r, 'r', "iiay");
+    if (e >= 0) e = sd_bus_message_append(r, "ii", SIDE, SIDE);
+    if (e >= 0) e = sd_bus_message_append_array(r, 'y', px, sizeof px);
+    if (e >= 0) e = sd_bus_message_close_container(r);
+    return e < 0 ? e : sd_bus_message_close_container(r);
+}
+
+static int get_item(sd_bus *b, const char *p, const char *i, const char *name, sd_bus_message *r, void *u, sd_bus_error *e) {
+    (void)b, (void)p, (void)i, (void)e;
+    tray *t = u;
+    if (!strcmp(name, "Category")) return sd_bus_message_append(r, "s", "ApplicationStatus");
+    if (!strcmp(name, "Id")) return sd_bus_message_append(r, "s", "bleedzer");
+    if (!strcmp(name, "Title")) return sd_bus_message_append(r, "s", "Bleedzer");
+    if (!strcmp(name, "Status")) return sd_bus_message_append(r, "s", "Active");
+    if (!strcmp(name, "IconName")) return sd_bus_message_append(r, "s", "");
+    if (!strcmp(name, "WindowId")) return sd_bus_message_append(r, "i", 0);
+    if (!strcmp(name, "ItemIsMenu")) return sd_bus_message_append(r, "b", 0);
+    if (!strcmp(name, "Menu")) return sd_bus_message_append(r, "o", MENU);
+    if (!strcmp(name, "IconPixmap")) return pixmap(r);
+    int x = sd_bus_message_open_container(r, 'r', "sa(iiay)ss"); // ToolTip
+    if (x >= 0) x = sd_bus_message_append(r, "sa(iiay)ss", "", 0, "Bleedzer", t->title ? t->title : "");
+    return x < 0 ? x : sd_bus_message_close_container(r);
+}
+
+static int item_call(sd_bus_message *msg, void *u, sd_bus_error *e) {
+    (void)e;
+    const char *name = sd_bus_message_get_member(msg);
+    if (!strcmp(name, "Activate")) push(u, WINDOW);
+    else if (!strcmp(name, "SecondaryActivate")) push(u, TOGGLE);
+    return sd_bus_reply_method_return(msg, "");
+}
+
+// Line `k` of the words, in `out`; "" when there are not so many.
+static const char *line(const tray *t, int k, char out[static 128]) {
+    const char *from = t->words ? t->words : "";
+    while (k-- > 0) from += strcspn(from, "\n"), from += *from == '\n';
+    snprintf(out, 128, "%.*s", (int)strcspn(from, "\n"), from);
+    return out;
+}
+
+static const char *label(const tray *t, int id, char out[static 128]) {
+    switch (id) {
+    case WINDOW: return line(t, t->shown ? 0 : 1, out);
+    case TOGGLE: return line(t, t->on ? 2 : 3, out);
+    case NEXT: return line(t, 4, out);
+    case PREVIOUS: return line(t, 5, out);
+    case QUIT: return line(t, 6, out);
+    case LOVE: case LOUDER: case QUIETER: case MUTE: return line(t, 7 + id - LOVE, out);
+    default: return NULL;
+    }
+}
+
+static int props(const tray *t, sd_bus_message *r, int id) {
+    if (id == 0) return sd_bus_message_append(r, "a{sv}", 1, "children-display", "s", "submenu");
+    char text[128];
+    const char *l = label(t, id, text);
+    if (l && !*l) return sd_bus_message_append(r, "a{sv}", 1, "visible", "b", 0);
+    return l ? sd_bus_message_append(r, "a{sv}", 1, "label", "s", l) : sd_bus_message_append(r, "a{sv}", 1, "type", "s", "separator");
+}
+
+static int put_item(const tray *t, sd_bus_message *r, int id) {
+    int e = sd_bus_message_open_container(r, 'r', "ia{sv}av");
+    if (e >= 0) e = sd_bus_message_append(r, "i", id);
+    if (e >= 0) e = props(t, r, id);
+    if (e >= 0) e = sd_bus_message_open_container(r, 'a', "v");
+    for (size_t i = 0; id == 0 && e >= 0 && i < sizeof order_of / sizeof *order_of; i++) {
+        e = sd_bus_message_open_container(r, 'v', "(ia{sv}av)");
+        if (e >= 0) e = put_item(t, r, order_of[i]);
+        if (e >= 0) e = sd_bus_message_close_container(r);
+    }
+    if (e >= 0) e = sd_bus_message_close_container(r);
+    return e < 0 ? e : sd_bus_message_close_container(r);
+}
+
+static int menu_call(sd_bus_message *msg, void *u, sd_bus_error *e) {
+    tray *t = u;
+    const char *name = sd_bus_message_get_member(msg), *what;
+    int32_t id = 0;
+    if (!strcmp(name, "Event")) {
+        int x = sd_bus_message_read(msg, "is", &id, &what);
+        if (x < 0) return x;
+        char text[128];
+        const char *l = label(t, id, text);
+        if (!strcmp(what, "clicked") && l && *l) push(t, id);
+        return sd_bus_reply_method_return(msg, "");
+    }
+    if (!strcmp(name, "AboutToShow")) return sd_bus_reply_method_return(msg, "b", 0);
+    sd_bus_message *r = NULL;
+    int x = sd_bus_message_new_method_return(msg, &r);
+    if (!strcmp(name, "GetLayout")) {
+        char text[128];
+        if (x >= 0) x = sd_bus_message_read(msg, "i", &id);
+        if (x >= 0 && id != 0 && !label(t, id, text) && (id < LINE_A || id > LINE_C)) {
+            sd_bus_message_unref(r);
+            return sd_bus_error_set(e, SD_BUS_ERROR_INVALID_ARGS, "no such item");
+        }
+        if (x >= 0) x = sd_bus_message_append(r, "u", t->revision);
+        if (x >= 0) x = put_item(t, r, id);
+    } else { // GetGroupProperties; no ids means all of them
+        const int32_t *ids = NULL;
+        size_t n = 0;
+        if (x >= 0) x = sd_bus_message_read_array(msg, 'i', (const void **)&ids, &n);
+        n /= sizeof *ids;
+        bool all = n == 0;
+        if (all) n = sizeof order_of / sizeof *order_of;
+        if (x >= 0) x = sd_bus_message_open_container(r, 'a', "(ia{sv})");
+        for (size_t i = 0; x >= 0 && i < n; i++) {
+            int one = all ? order_of[i] : ids[i];
+            if (one < 0 || one > MUTE) continue;
+            x = sd_bus_message_open_container(r, 'r', "ia{sv}");
+            if (x >= 0) x = sd_bus_message_append(r, "i", one);
+            if (x >= 0) x = props(t, r, one);
+            if (x >= 0) x = sd_bus_message_close_container(r);
+        }
+        if (x >= 0) x = sd_bus_message_close_container(r);
+    }
+    if (x >= 0) x = sd_bus_send(NULL, r, NULL);
+    sd_bus_message_unref(r);
+    return x < 0 ? x : 1;
+}
+
+static int get_menu(sd_bus *b, const char *p, const char *i, const char *name, sd_bus_message *r, void *u, sd_bus_error *e) {
+    (void)b, (void)p, (void)i, (void)u, (void)e;
+    if (!strcmp(name, "Version")) return sd_bus_message_append(r, "u", 3);
+    if (!strcmp(name, "IconThemePath")) return sd_bus_message_append(r, "as", 0);
+    return sd_bus_message_append(r, "s", !strcmp(name, "Status") ? "normal" : "ltr");
+}
+
+#define METHOD(n, in, out, f) SD_BUS_METHOD(n, in, out, f, SD_BUS_VTABLE_UNPRIVILEGED)
+#define ITEM_IS(n, t) SD_BUS_PROPERTY(n, t, get_item, 0, 0)
+#define MENU_IS(n, t) SD_BUS_PROPERTY(n, t, get_menu, 0, SD_BUS_VTABLE_PROPERTY_CONST)
+
+static const sd_bus_vtable item_table[] = {
+    SD_BUS_VTABLE_START(0),
+    METHOD("Activate", "ii", "", item_call), METHOD("SecondaryActivate", "ii", "", item_call),
+    METHOD("ContextMenu", "ii", "", item_call), METHOD("Scroll", "is", "", item_call),
+    ITEM_IS("Category", "s"), ITEM_IS("Id", "s"), ITEM_IS("Title", "s"), ITEM_IS("Status", "s"), ITEM_IS("IconName", "s"),
+    ITEM_IS("WindowId", "i"), ITEM_IS("ItemIsMenu", "b"), ITEM_IS("Menu", "o"), ITEM_IS("IconPixmap", "a(iiay)"),
+    ITEM_IS("ToolTip", "(sa(iiay)ss)"),
+    SD_BUS_SIGNAL("NewToolTip", "", 0),
+    SD_BUS_VTABLE_END,
+};
+
+static const sd_bus_vtable menu_table[] = {
+    SD_BUS_VTABLE_START(0),
+    METHOD("GetLayout", "iias", "u(ia{sv}av)", menu_call), METHOD("GetGroupProperties", "aias", "a(ia{sv})", menu_call),
+    METHOD("Event", "isvu", "", menu_call), METHOD("AboutToShow", "i", "b", menu_call),
+    MENU_IS("Version", "u"), MENU_IS("Status", "s"), MENU_IS("TextDirection", "s"), MENU_IS("IconThemePath", "as"),
+    SD_BUS_SIGNAL("LayoutUpdated", "ui", 0),
+    SD_BUS_VTABLE_END,
+};
+
+static int registered(sd_bus_message *r, void *u, sd_bus_error *e) {
+    (void)e;
+    ((tray *)u)->there = !sd_bus_message_is_method_error(r, NULL);
+    return 0;
+}
+
+// The desktop's panel came, went or started again.
+static int watcher_moved(sd_bus_message *r, void *u, sd_bus_error *e) {
+    (void)e;
+    tray *t = u;
+    const char *name, *was, *is;
+    if (sd_bus_message_read(r, "sss", &name, &was, &is) < 0) return 0;
+    t->there = false;
+    const char *me = NULL;
+    if (*is && sd_bus_get_unique_name(t->bus, &me) >= 0)
+        sd_bus_call_method_async(t->bus, NULL, WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", registered, t, "s", me);
+    return 0;
+}
+
+void bd_tray_close(uint64_t h) {
+    tray *t = (tray *)(uintptr_t)h;
+    sd_bus_flush_close_unref(t->bus);
+    free(t->title);
+    free(t->words);
+    free(t);
+}
+
+// Returns 0 if there is no bus. Without a panel that takes icons, it waits for one.
+uint64_t bd_tray_open(const uint8_t *address, size_t n) {
+    tray *t = calloc(1, sizeof *t);
+    if (!t) return 0;
+    t->revision = 1;
+    t->shown = true;
+    t->bus = bd_connect(address, n);
+    if (!t->bus || sd_bus_add_object_vtable(t->bus, NULL, ITEM, "org.kde.StatusNotifierItem", item_table, t) < 0
+        || sd_bus_add_object_vtable(t->bus, NULL, MENU, "com.canonical.dbusmenu", menu_table, t) < 0
+        || sd_bus_add_match(t->bus, NULL, "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" WATCHER "'",
+                            watcher_moved, t) < 0) {
+        bd_tray_close((uint64_t)(uintptr_t)t);
+        return 0;
+    }
+    // Asked once and waited for, briefly: a window may only start hidden if the icon is there.
+    sd_bus_set_method_call_timeout(t->bus, 1000000);
+    const char *me = NULL;
+    int host = 0;
+    if (sd_bus_get_property_trivial(t->bus, WATCHER, "/StatusNotifierWatcher", WATCHER, "IsStatusNotifierHostRegistered", NULL, 'b', &host) >= 0
+        && host && sd_bus_get_unique_name(t->bus, &me) >= 0)
+        t->there = sd_bus_call_method(t->bus, WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", NULL, NULL, "s", me) >= 0;
+    return (uint64_t)(uintptr_t)t;
+}
+
+int32_t bd_tray_fd(uint64_t h) { return sd_bus_get_fd(((tray *)(uintptr_t)h)->bus); }
+int32_t bd_tray_there(uint64_t h) { return ((tray *)(uintptr_t)h)->there; }
+
+void bd_tray_show(uint64_t h, const uint8_t *title, size_t n, const uint8_t *words, size_t m, int32_t on, int32_t shown) {
+    tray *t = (tray *)(uintptr_t)h;
+    char *next = strndup(n ? (const char *)title : "", n);
+    if (next && (!t->title || strcmp(t->title, next))) {
+        free(t->title);
+        t->title = next;
+        sd_bus_emit_signal(t->bus, ITEM, "org.kde.StatusNotifierItem", "NewToolTip", "");
+    } else free(next);
+    char *menu = strndup(m ? (const char *)words : "", m);
+    bool said = menu && (!t->words || strcmp(t->words, menu));
+    if (said) {
+        free(t->words);
+        t->words = menu;
+    } else free(menu);
+    if (said || t->on != (on != 0) || t->shown != (shown != 0)) {
+        t->on = on != 0, t->shown = shown != 0;
+        sd_bus_emit_signal(t->bus, MENU, "com.canonical.dbusmenu", "LayoutUpdated", "ui", ++t->revision, 0);
+    }
+    sd_bus_flush(t->bus);
+}
+
+// Serves what has arrived, without waiting, and hands over the next order, or 0.
+int32_t bd_tray_next(uint64_t h) {
+    tray *t = (tray *)(uintptr_t)h;
+    int r;
+    while ((r = sd_bus_process(t->bus, NULL)) > 0) {}
+    if (r < 0) t->there = false; // the bus is gone
+    sd_bus_flush(t->bus);
+    if (!t->count) return 0;
+    int order = t->queue[t->head];
+    t->head = (t->head + 1) % QUEUE;
+    t->count--;
+    return order;
+}

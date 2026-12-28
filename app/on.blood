@@ -1,0 +1,1134 @@
+/// Every change to the window's state. Pure: what must happen outside goes to `out`.
+namespace bleedzer
+
+@derive(Copy, Eq, Show)
+pub enum ZoomStep { Out, Reset, In }
+
+pub enum Msg {
+    /// A thread rang, or nothing to do: the loop reads the channels after every turn.
+    Nothing
+    Tick
+    Nav(model.Place)
+    Back
+    Retry
+    SearchKey
+    SearchTyped(str)
+    SearchSubmit
+    /// Search for one of what was offered.
+    Suggestion(str)
+    ArlTyped(str)
+    ArlSubmit
+    /// Start (or restart) signing in with the browser.
+    BeginSignIn
+    CancelSignIn
+    /// With the session that is kept, after a failure of the network.
+    SignInAgain
+    Guest
+    ShowSignIn
+    SignOut
+    /// Play the page's tracks from this row.
+    PlayRow(u64)
+    PlayPage
+    ShufflePage
+    Enqueue(model.Track)
+    PlayNext(model.Track)
+    Dislike(str)
+    /// Play a place, or the songs like something, without going there.
+    PlayPlace(model.Place)
+    ShuffleLibrary
+    /// Play it and show its words.
+    Sing(model.Track)
+    Fold
+    Over(Over)
+    ListName(str)
+    ListAbout(str)
+    ListKind(u64)
+    MakeList
+    /// The dialog of a new playlist, filled in with the one on screen.
+    EditList
+    DeleteList(str)
+    RemoveFrom { playlist: str, track: str }
+    Add { what: Adding, to: Whither }
+    /// The dialog of a new playlist that starts with these.
+    ListOf(Adding)
+    /// Puts a link in the clipboard.
+    Copy(str)
+    Sort(By)
+    /// A row of the queue is dragged to where the pointer is, dropped, or let be.
+    Drag { row: u64, y: f32 }
+    Drop
+    DragOff
+    /// The same from the keyboard.
+    MoveRow { row: u64, to: u64 }
+    ClearQueue
+    Mute
+    Even(bool)
+    QuickTab(u64)
+    /// Put it under "Quick access", or take it away.
+    Pin(model.Card)
+    Unpin(model.Place)
+    /// Fold or unfold a section of the sidebar.
+    Shut(u64)
+    Filter(str)
+    Owned(u64)
+    Tab(u64)
+    /// Show a shelf from this card on.
+    Page { shelf: u64, from: u64 }
+    Quality(model.Quality)
+    Curve(u64)
+    CurveOwn
+    CurveTyped(str)
+    Notifications(bool)
+    CloseToTray(bool)
+    StartInTray(bool)
+    ResetSettings
+    /// The window was closed, and goes to the tray.
+    Hide
+    Tray(desk.TrayOrder)
+    /// The sidebar.
+    SideBy(f32)
+    SideTo(f32)
+    /// Nothing has moved it since its move number `n`.
+    SideStill(u64)
+    QueueBy(f32)
+    QueueTo(f32)
+    WordsBy { by: f32, tall: f32 }
+    WordsTo(f32)
+    Toggle
+    Next
+    Previous
+    SeekBy(i64)
+    SeekTo(f32)
+    /// To this millisecond: a line of the words was pressed.
+    SeekAt(u64)
+    VolumeBy(f32)
+    VolumeTo(f32)
+    Shuffle
+    Repeat
+    Love { track: str, on: bool }
+    Save { place: model.Place, on: bool }
+    Show(Panel)
+    Jump(u64)
+    Remove(u64)
+    ScrollBy(f32)
+    ScrollTo(f32)
+    /// A page of sections, which only the window can measure.
+    SlideBy { by: f32, tall: f32 }
+    /// Nothing has moved what fills the window since move number `n`.
+    Still(u64)
+    Zoom(ZoomStep)
+    Escape
+    Dismiss
+    /// The pointer is on a button with a name to show, and has been since tip number `n`.
+    Hint(Tip)
+    HintDue(u64)
+    /// The wheel over such a button, which stands at `x`, `y`: for what scrolls under it.
+    Roll { by: f32, x: f32, y: f32 }
+    /// How tall a page of sections is.
+    Tall(f32)
+    /// The pointer is on a notice, or it was pressed.
+    NoticeSeen(str)
+    NoticeOpen(str)
+    /// Move something to the other list of the recommendations.
+    Ban { id: str, artist: bool }
+    /// What the settings of the account leave to the web.
+    WebAccount
+    /// Who the person is: written, and saved together.
+    OwnName(str)
+    OwnBorn(str)
+    OwnSex(str)
+    OwnSave
+    /// The rest of the account is saved at once.
+    Set(model.OwnChange)
+    PickTyped(str)
+    /// The `at`th of `options_of`.
+    Opted { of: Setting, at: u64 }
+    /// The language or the country of the open dialog, by its code.
+    Picked(str)
+    Paint(Tone)
+    Light(bool)
+    Speak(model.Lang)
+}
+
+pub const ZOOM_MIN: f32 = 0.75
+pub const ZOOM_MAX: f32 = 1.6
+
+/// The id of the search field, for Ctrl+K.
+pub fn search_id() -> ui.Id { ui.key("root").child("all").child("top").child("main").child("strip").child("find").child("search") }
+
+/// The id of the field for the power of the volume curve.
+pub fn curve_id() -> ui.Id { ui.key("root").child("all").child("top").child("main").child("account").child("list").child("all").child("in").child("sound").child("curve").child("n") }
+
+/// The id of what drags a row of the queue.
+pub fn grip_id(row: u64) -> ui.Id { ui.key("root").child("all").child("full").child("body").child("next").child("rows").child("list").index(row + 1).child("grip") }
+
+pub fn on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
+    // A press may change what the button does, and so its name.
+    match m { .Nothing | .Tick | .Hint(_) | .HintDue(_) | .Tall(_) | .Still(_) | .SideStill(_) => {}, _ => s.tip = .None }
+    match move m {
+        .Nothing => {}
+        .Tick => {
+            if s.toast_left > 0 { s.toast_left -= 1 }
+            if s.toast_left == 0 { s.toast = "" }
+        }
+        .Nav(p) => s.go(move p, true)
+        .Back => s.go_back()
+        .Retry => {
+            let (p, tab) = (s.place.clone(), s.tab)
+            s.go(move p, false)
+            if s.place == .Account { s.tab = tab }
+        }
+        .SearchKey => cmds.focus(search_id())
+        .SearchTyped(q) => {
+            s.search = q
+            s.suggest_shut = false
+            s.suggest()
+        }
+        .SearchSubmit => {
+            s.shut_suggestions()
+            let q = s.search.trim().clone()
+            match deezer.link_of(q) {
+                .Some(.To(p)) => s.go(p.clone(), true)
+                // A song or a short link: the library has to ask where it leads.
+                .Some(_) => s.out.push(.Ask(.Link(q)))
+                .None => if !q.is_empty() { s.go(.Search(q), true) }
+            }
+        }
+        .Suggestion(q) => {
+            s.search = q.clone()
+            s.go(.Search(q), true)
+        }
+        .ArlTyped(shown) => s.arl = unmask(s.arl, shown)
+        .ArlSubmit => {
+            let arl = s.arl.trim().clone()
+            s.arl = ""
+            if !arl.is_empty() {
+                s.stop_waiting()
+                s.signing = true
+                s.again = false
+                s.why = ""
+                s.out.push(.Ask(.SignIn(arl.clone())))
+                s.out.push(.Deck(.SignedIn(arl)))
+            }
+        }
+        .BeginSignIn => {
+            s.waiting = true
+            s.why = ""
+            s.out.push(.Ask(.BeginSignIn))
+        }
+        .CancelSignIn => s.stop_waiting()
+        .SignInAgain => {
+            s.stop_waiting()
+            s.again = false
+            s.signing = true
+            s.why = ""
+            s.out.push(.Ask(.SignInAgain))
+        }
+        .Guest => { s.stop_waiting(); s.screen = .Main; s.go(.Home, false); s.resume_queue() }
+        .ShowSignIn => s.screen = .SignIn
+        .SignOut => {
+            s.out.push(.Ask(.SignOut))
+            s.out.push(.Deck(.SignedOut))
+            s.signed_out("")
+        }
+        .PlayRow(at) => s.play(at)
+        .PlayPage => { let order = s.order(); if !order.is_empty() { s.play(order[0]) } }
+        .ShufflePage => { if s.page is .Some(p) { let page = p.clone(); s.play_mixed(page.tracks, .Some(page.place), page.total) } }
+        .Enqueue(t) => { s.over = .Nothing; s.out.push(.Deck(.Enqueue(t))); s.say("Added to queue") }
+        .PlayNext(t) => { s.over = .Nothing; s.out.push(.Deck(.PlayNext(t))); s.say("Will play next") }
+        .Dislike(track) => {
+            s.over = .Nothing
+            if s.playing.track is .Some(t) { if t.id == track { s.out.push(.Deck(.Next)) } }
+            s.out.push(.Ask(.Dislike(track)))
+        }
+        .PlayPlace(p) => s.fetch_to_play(p, false)
+        .ShuffleLibrary => s.fetch_to_play(.Mix("library"), true)
+        .Sing(t) => {
+            s.over = .Nothing
+            s.sing(t)
+            s.panel = .Words
+            s.ask_words()
+        }
+        .Fold => s.folded = !s.folded
+        .Over(o) => {
+            if o is .NewList { s.list_id = ""; s.list_name = ""; s.list_about = ""; s.list_kind = 0; s.list_of = .None }
+            s.shut_suggestions()
+            if o is .Quick { s.need_quick() }
+            if o is .Bell { s.out.push(.Ask(.Notices)) }
+            if o is .Pick { .. } { s.pick = "" }
+            s.over = o
+        }
+        .ListName(t) => s.list_name = t
+        .ListAbout(t) => s.list_about = t
+        .ListKind(k) => s.list_kind = k
+        .MakeList => {
+            let title = s.list_name.trim().clone()
+            if !title.is_empty() {
+                s.over = .Nothing
+                let about = s.list_about.trim().clone()
+                if s.list_id.is_empty() {
+                    let to: Whither = .NewList { title, about, kind: s.list_kind }
+                    match std.mem.replace(mut s.list_of, .None) {
+                        .Some(what) => s.add(what, to)
+                        .None => s.add_there([], to)
+                    }
+                } else {
+                    s.out.push(.Ask(.EditPlaylist { id: s.list_id.clone(), title, about, kind: s.list_kind }))
+                }
+            }
+        }
+        .EditList => s.edit_list()
+        .DeleteList(id) => {
+            s.over = .Nothing
+            s.out.push(.Ask(.DeletePlaylist(id)))
+        }
+        .RemoveFrom { playlist, track } => {
+            s.over = .Nothing
+            s.remove_song(playlist, track)
+        }
+        .Add { what, to } => { s.over = .Nothing; s.add(what, to) }
+        .ListOf(what) => { on(mut s, .Over(.NewList), mut cmds); s.list_of = .Some(what) }
+        .Copy(link) => { s.over = .Nothing; s.copy = link }
+        .Sort(by) => {
+            // Up, down, and as it came.
+            s.sort = match s.sort { .Some((was, down)) if was == by => if down { .None } else { .Some((by, true)) }, _ => .Some((by, false)) }
+            s.scroll = 0.0
+            s.refilter()
+            // What goes first may not have come yet.
+            s.ask_more()
+        }
+        .Drag { row, y } => s.drag = .Some(Drag { row, to: s.queue_row_at(y) })
+        .Drop => if std.mem.replace(mut s.drag, .None) is .Some(d) { if d.row != d.to { s.out.push(.Deck(.Move { row: d.row, to: d.to })) } }
+        .DragOff => s.drag = .None
+        .MoveRow { row, to } => if to < s.queue.len() {
+            s.out.push(.Deck(.Move { row, to }))
+            cmds.focus(grip_id(to))
+        }
+        .ClearQueue => { s.queue_scroll = 0.0; s.out.push(.Deck(.Clear)) }
+        .Mute => {
+            let now = s.playing.volume
+            if now > 0.0 { s.loud = now }
+            s.volume(if now > 0.0 { 0.0 } else { s.loud })
+        }
+        .Even(on) => { s.even = on; s.out.push(.Deck(.Even(on))) }
+        .QuickTab(k) => { s.quick_tab = k; s.need_quick() }
+        .Unpin(p) => {
+            s.over = .Nothing
+            if p == .Flow { s.flow_pinned = false }
+            s.pins = [c.clone() for c in s.pins if c.place != p]
+        }
+        .Shut(k) => if k == 1 { s.shut_quick = !s.shut_quick } else { s.shut_lists = !s.shut_lists }
+        .Pin(c) => {
+            if c.place == .Flow { s.flow_pinned = !s.flow_pinned; return }
+            let had = s.pins.len()
+            s.pins = [p.clone() for p in s.pins if p.place != c.place]
+            if s.pins.len() == had { s.pins.push(c) }
+        }
+        // What matches may be in what has not come yet.
+        .Filter(t) => { s.filter = t; s.scroll = 0.0; s.refilter(); s.ask_more() }
+        .Owned(k) => { s.owned = k; s.scroll = 0.0; s.refilter() }
+        .Tab(k) => {
+            // The tabs of the recommendations are pages of their own.
+            if s.place is .Taste { artists, .. } { s.flip_taste(.Taste { artists, out: k == 1 }) }
+            s.tab = k
+            s.scroll = 0.0
+            s.tall = 0.0
+            s.refilter()
+        }
+        .Page { shelf, from } => { let _ = s.paged.insert(shelf, from) }
+        .Quality(q) => { s.quality = q; s.out.push(.Deck(.Quality(q))) }
+        .Curve(n) => { s.curve = n; s.curve_own = n != 1; s.curve_text = "$n"; s.out.push(.Deck(.Curve(n))) }
+        .CurveOwn => {
+            // What the original uses, to start from.
+            if !s.curve_own { on(mut s, .Curve(4), mut cmds) }
+            cmds.focus(curve_id())
+        }
+        .CurveTyped(t) => {
+            let digits = ""
+            for c in t.chars() { if c >= 48 && c <= 57 && digits.len() < 2 { digits.push_char(std.text.Char(c)) } }
+            // Nothing or 0 is a number half written: the last good one stays.
+            let n = std.num.parse_u64(digits) catch { std.Malformed | std.Overflow => 0 }
+            if n > 0 { s.curve = n; s.out.push(.Deck(.Curve(n))) }
+            s.curve_text = digits
+        }
+        .Notifications(on) => { s.notifications = on; s.out.push(.Deck(.Notifications(on))) }
+        .CloseToTray(on) => s.close_to_tray = on
+        .StartInTray(on) => s.start_in_tray = on
+        .ResetSettings => {
+            let d = Settings {}
+            s.close_to_tray = d.close_to_tray
+            s.start_in_tray = d.start_in_tray
+            s.zoom = d.zoom
+            s.paint(d.tone, d.light)
+            on(mut s, .Curve(d.curve), mut cmds)
+            on(mut s, .Even(d.even), mut cmds)
+            on(mut s, .Notifications(d.notifications), mut cmds)
+            on(mut s, .Quality(d.quality), mut cmds)
+        }
+        .Speak(lang) => {
+            s.look.lang = lang
+            s.out.push(.Ask(.Speak(lang)))
+            // Without leaving the settings: what is being written there stays.
+            if s.place == .Account && s.account.is_some() { s.out.push(.Ask(.Look(.Account))) }
+        }
+        .Hide => s.hidden = true
+        .Tray(o) => match o {
+            .Window => s.hidden = !s.hidden
+            .Toggle => on(mut s, .Toggle, mut cmds)
+            .Next => on(mut s, .Next, mut cmds)
+            .Previous => on(mut s, .Previous, mut cmds)
+            .Love => if s.lovable() is .Some(t) { on(mut s, .Love { track: t.id.clone(), on: !t.loved }, mut cmds) }
+            .Louder => on(mut s, .VolumeBy(0.05), mut cmds)
+            .Quieter => on(mut s, .VolumeBy(-0.05), mut cmds)
+            .Mute => on(mut s, .Mute, mut cmds)
+            // The loop ends itself.
+            .Quit => {}
+        }
+        .SideBy(d) => s.side_to(std.num.min(s.side_scroll, s.side_view().1) + d, mut cmds)
+        .SideTo(r) => s.side_to(r * s.side_view().1, mut cmds)
+        .SideStill(n) => if n == s.side_moves { s.side_moving = false }
+        .QueueBy(d) => { s.queue_scroll = std.num.clamp(std.num.min(s.queue_scroll, s.queue_view().1) + d, 0.0, s.queue_view().1); s.stir(mut cmds) }
+        .QueueTo(r) => { s.queue_scroll = std.num.clamp(r, 0.0, 1.0) * s.queue_view().1; s.stir(mut cmds) }
+        .WordsBy { by, tall } => { s.words_tall = tall; s.words_scroll = std.num.clamp(s.words_scroll + by, 0.0, s.words_view().1); s.stir(mut cmds) }
+        .WordsTo(r) => { s.words_scroll = std.num.clamp(r, 0.0, 1.0) * s.words_view().1; s.stir(mut cmds) }
+        .Toggle => s.out.push(.Deck(.Toggle))
+        .Next => s.out.push(.Deck(.Next))
+        .Previous => s.out.push(.Deck(.Previous))
+        .SeekBy(d) => {
+            let at = std.num.clamp(s.playing.at_ms.to_i64() + d, 0, s.playing.total_ms.to_i64()).to_u64()
+            s.seek(at)
+        }
+        .SeekTo(r) => s.seek((std.num.clamp(r, 0.0, 1.0) * s.playing.total_ms.to_f32()).to_u64())
+        .SeekAt(ms) => s.seek(ms)
+        .VolumeBy(d) => s.volume(s.playing.volume + d)
+        .VolumeTo(v) => s.volume(v)
+        .Shuffle => s.flip_shuffle()
+        .Repeat => {
+            s.playing.repeat = match s.playing.repeat { .Off => .All, .All => .One, .One => .Off }
+            s.out.push(.Deck(.Repeat(s.playing.repeat)))
+        }
+        .Love { track, on } => {
+            s.over = .Nothing
+            s.mark_loved(track, on)
+            s.out.push(.Ask(.Love { track, on }))
+        }
+        .Save { place, on } => {
+            s.keep(place, on)
+            let list = place is .Playlist(_)
+            s.out.push(.Ask(.Save { place, on }))
+            // For the sidebar.
+            if list && on { s.out.push(.Ask(.Open { place: .Playlists, from: 0 })) }
+        }
+        .Show(p) => {
+            s.shut_suggestions()
+            s.queue_scroll = s.queue_at.to_f32() * TRACK_H
+            s.panel = if s.panel == p { .Closed } else { p }
+            s.ask_words()
+        }
+        .Jump(row) => s.out.push(.Deck(.Jump { row }))
+        .Remove(row) => s.out.push(.Deck(.Drop { row }))
+        .ScrollBy(d) => { s.scroll_to(std.num.min(s.scroll, s.max_scroll()) + d); s.stir(mut cmds) }
+        .ScrollTo(r) => { s.scroll_to(r * s.max_scroll()); s.stir(mut cmds) }
+        .Tall(h) => s.tall = h
+        .Roll { by, x, y } => {
+            if s.over is .Nothing && y < s.height - BAR_H {
+                if s.panel == .Queue { on(mut s, .QueueBy(by), mut cmds) }
+                else if s.panel == .Closed && x < s.side_w() { on(mut s, .SideBy(by), mut cmds) }
+                else if s.panel == .Closed && y >= TOP_H { on(mut s, .ScrollBy(by), mut cmds) }
+            }
+        }
+        .SlideBy { by, tall } => { s.tall = tall; on(mut s, .ScrollBy(by), mut cmds) }
+        .Still(n) => if n == s.moves { s.moving = false }
+        .Zoom(z) => s.zoom = match z {
+            .Out => std.num.max(s.zoom - 0.1, ZOOM_MIN),
+            .Reset => 1.0,
+            .In => std.num.min(s.zoom + 0.1, ZOOM_MAX),
+        }
+        .Escape => {
+            let offered = !s.suggestions.is_empty()
+            s.shut_suggestions()
+            if offered {
+                // Only the list goes.
+            } else if s.over is .Nothing == false {
+                s.over = .Nothing
+            } else if s.screen == .SignIn {
+                if s.account.is_some() { s.screen = .Main }
+            } else if s.panel != .Closed {
+                s.panel = .Closed
+            } else {
+                s.go_back()
+            }
+        }
+        .Dismiss => { s.toast = ""; s.toast_left = 0 }
+        .Hint(t) => {
+            let same: Option<bool> = if s.tip is .Some(old) { if old.id == t.id && old.label == t.label { .Some(old.shown) } else { .None } } else { .None }
+            if same is .None {
+                s.tips += 1
+                cmds.after(std.time.millis(450), .HintDue(s.tips))
+            }
+            // It may have scrolled since.
+            s.tip = .Some(Tip { shown: same ?? false, ..t })
+        }
+        .HintDue(n) => if n == s.tips { if s.tip is .Some(t) { s.tip = .Some(Tip { shown: true, ..t.clone() }) } }
+        .NoticeSeen(id) => s.notice_read(id)
+        .NoticeOpen(id) => {
+            s.notice_read(id)
+            for n in s.notices.clone() { if n.id == id { s.open_link(n.url) } }
+        }
+        .Ban { id, artist } => s.ban(id, artist)
+        .WebAccount => { s.over = .Nothing; s.out.push(.Ask(.Visit("https://www.deezer.com/account"))) }
+        .OwnName(t) => s.draft.name = t
+        .OwnBorn(t) => s.draft.born = t
+        .OwnSex(t) => s.draft.sex = t
+        .OwnSave => {
+            let .Some(who) = s.own_unsaved() else { return }
+            s.draft.name = s.draft.name.trim().clone()
+            s.draft.born = s.draft.born.trim().clone()
+            s.out.push(.Ask(.Set(who)))
+        }
+        .Set(change) => s.set_own(change)
+        .PickTyped(t) => s.pick = t
+        .Opted { of, at } => {
+            s.over = .Nothing
+            let all = options_of(s, of)
+            if at < all.len() { on(mut s, all[at].2.clone(), mut cmds) }
+        }
+        .Picked(code) => {
+            let country = s.over is .Pick { country: true }
+            s.over = .Nothing
+            if country { s.set_own(.Country(code)) } else { s.draft.lang = code }
+        }
+        .Paint(t) => { let on = s.light; s.paint(t, on) }
+        .Light(on) => { let t = s.tone; s.paint(t, on) }
+    }
+}
+
+priv fn State.notice_read(mut s: State, id: str) {
+    for n in mut s.notices {
+        if n.id == id && !n.read { n.read = true; s.out.push(.Ask(.NoticeRead(id.clone()))) }
+    }
+}
+
+/// Where a notice leads: here when the app has it, or to Deezer's web. Anywhere else, nowhere.
+priv fn State.open_link(mut s: State, link: str) {
+    s.over = .Nothing
+    let url = if link.starts_with("/") { "https://www.deezer.com$link" } else { link.clone() }
+    match deezer.link_of(url) {
+        .Some(.To(p)) => s.go(p.clone(), true)
+        .Some(_) => s.out.push(.Ask(.Link(url)))
+        .None => if url.starts_with("https://www.deezer.com/") { s.out.push(.Ask(.Visit(url))) }
+    }
+}
+
+priv fn changed(now: str, old: str) -> str { if now == old { "" } else { now.clone() } }
+
+/// What is written about the person and can be saved: only what changed, and nothing while the day is not one.
+pub fn State.own_unsaved(s: State) -> Option<model.OwnChange> {
+    let .Some(p) = s.page else { return .None }
+    let .Some(own) = p.own else { return .None }
+    let name = s.draft.name.trim().clone()
+    let born = s.draft.born.trim().clone()
+    if name.is_empty() || (born != own.born && deezer.iso_day(born).is_empty()) { return .None }
+    let who = model.OwnChange.Who { name: changed(name, own.name), born: changed(born, own.born), sex: changed(s.draft.sex, own.sex), lang: changed(s.draft.lang, own.lang) }
+    if who == (model.OwnChange.Who { name: "", born: "", sex: "", lang: "" }) { .None } else { .Some(who) }
+}
+
+/// Shows it changed at once; Deezer's answer puts it back when it refuses.
+priv fn State.set_own(mut s: State, move change: model.OwnChange) {
+    s.over = .Nothing
+    let .Some(p) = s.page else { return }
+    let .Some(old) = p.own else { return }
+    let own = old.clone()
+    match change {
+        .Who { .. } => {}
+        .Country(code) => own.country = code.clone()
+        .Explicit(level) => own.explicit = level.clone()
+        .Hidden(on) => own.hidden = on
+        .Optin(o) => for x in mut own.optins { if x.name == o.name { x.by = o.by.clone() } }
+        .Device(id) => own.devices = [d.clone() for d in own.devices if d.id != id]
+    }
+    if own == old { return }
+    let page = p.clone()
+    page.own = .Some(own)
+    s.page = .Some(page)
+    s.out.push(.Ask(.Set(change)))
+}
+
+/// Goes to the other list of the recommendations. The heading stays, and so does the list left, for the way back.
+priv fn State.flip_taste(mut s: State, move p: model.Place) {
+    if p == s.place { return }
+    let left = std.mem.replace(mut s.page, .None)
+    let other = std.mem.replace(mut s.aside, .None)
+    if !s.loading { s.aside = left }
+    s.tab = if s.tab == 1 { 0 } else { 1 }
+    s.place = p.clone()
+    s.fetching_more = false
+    s.loading = other.is_none()
+    if s.loading {
+        s.page = .Some(model.Page { place: p.clone(), title: s.look.tr("Manage recommendations") })
+        s.out.push(.Ask(.Look(p)))
+    } else { s.page = other }
+    s.refilter()
+}
+
+priv fn State.ban(mut s: State, id: str, artist: bool) {
+    let .Taste { out, .. } = s.place else { return }
+    // It moves to the other list, which is read again when it is opened.
+    s.aside = .None
+    s.out.push(.Ask(.Ban { id: id.clone(), artist, on: !out }))
+    let .Some(p) = s.page else { return }
+    let page = p.clone()
+    if artist {
+        let cards = [c.clone() for c in all_cards(s.look, p) if c.place != .Artist(id.clone())]
+        page.shelves = [model.Shelf { title: s.look.tr("Artists"), cards }]
+    } else {
+        page.tracks = [t.clone() for t in p.tracks if t.id != id]
+        page.total -= std.num.min(p.tracks.len() - page.tracks.len(), page.total)
+    }
+    s.page = .Some(page)
+    s.refilter()
+    s.ask_more()
+}
+
+/// Scrolls the sidebar and shows its bar until a moment after the last move.
+priv fn State.side_to(mut s: State, y: f32, mut cmds: ui.Cmds<Msg>) {
+    s.side_scroll = std.num.clamp(y, 0.0, s.side_view().1)
+    s.side_moving = true
+    s.side_moves += 1
+    cmds.after(std.time.millis(800), .SideStill(s.side_moves))
+}
+
+/// What a setting can be: its name, whether it is that now, and what sets it.
+pub fn options_of(s: State, of: Setting) -> Vec<(str, bool, Msg)> {
+    match of {
+        .Quality => [
+            ("${s.look.tr("Standard")} • 128 kb/s", s.quality == .Mp3_128, .Quality(.Mp3_128))
+            ("${s.look.tr("High")} • 320 kb/s", s.quality == .Mp3_320, .Quality(.Mp3_320))
+            ("${s.look.tr("High fidelity")} • FLAC", s.quality == .Flac, .Quality(.Flac))
+        ]
+        .Curve => [(s.look.tr("Linear"), !s.curve_own, .Curve(1)), (s.look.tr("Exponent"), s.curve_own, .CurveOwn)]
+        .Lang => [(l.names().1.clone(), s.look.lang == l, .Speak(l)) for l in model.LANGS]
+        .Sex => [
+            (s.look.tr("Female"), s.draft.sex == "F", .OwnSex("F"))
+            (s.look.tr("Male"), s.draft.sex == "M", .OwnSex("M"))
+            (s.look.tr("Non-binary"), s.draft.sex == "NonBinary", .OwnSex("NonBinary"))
+        ]
+        // Only what Deezer lets this account have.
+        .Explicit => {
+            let own: Option<model.Own> = if s.page is .Some(p) { p.own.clone() } else { .None }
+            let .Some(o) = own else { return [] }
+            let now = if o.explicit.is_empty() { "explicit_display" } else { o.explicit.clone() }
+            let names: Vec<(str, str)> = [("explicit_display", "Show"), ("explicit_no_recommendation", "Don't recommend"), ("explicit_hide", "Hide")]
+            [(s.look.tr(n.1), n.0 == now, .Set(.Explicit(n.0.clone()))) for n in names if n.0 == now || o.levels.contains(n.0)]
+        }
+    }
+}
+
+/// Shows the bar of what fills the window until a moment after the last move.
+priv fn State.stir(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.moving = true
+    s.moves += 1
+    cmds.after(std.time.millis(800), .Still(s.moves))
+}
+
+/// A field that shows only dots: what it says now, turned back into the secret.
+pub fn unmask(old: str, shown: str) -> str {
+    let dots: u64 = 0
+    let typed = ""
+    for c in shown.chars() {
+        if c == 0x2022 { dots += 1 } else { typed.push_char(std.text.Char(c)) }
+    }
+    let kept = ""
+    let n: u64 = 0
+    for c in old.chars() {
+        if n == dots { break }
+        kept.push_char(std.text.Char(c))
+        n += 1
+    }
+    kept.push(typed)
+    kept
+}
+
+pub fn masked(secret: str) -> str {
+    let out = ""
+    for _ in secret.chars() { out.push("•") }
+    out
+}
+
+/// The song that plays, when it can be given a heart.
+pub fn State.lovable(s: State) -> Option<model.Track> {
+    if s.account.is_none() { return .None }
+    if s.playing.track is .Some(t) { if t.stream.is_empty() { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn State.add(mut s: State, what: Adding, to: Whither) {
+    match what {
+        .Song(t) => s.add_there([t.clone()], to)
+        .Queue => s.add_there(s.queue.clone(), to)
+        .Page => {
+            s.gather = .Some(to.clone())
+            s.gathered()
+            if s.gather.is_some() { s.say("Loading the whole list…") }
+        }
+    }
+}
+
+/// Adds the page once all of it is here, and until then asks for more.
+priv fn State.gathered(mut s: State) {
+    if s.gather.is_none() { return }
+    let .Some(p) = s.page else { return }
+    if p.tracks.len() < p.total { s.ask_more(); return }
+    let tracks = [p.tracks[i].clone() for i in s.order()]
+    if std.mem.replace(mut s.gather, .None) is .Some(to) { s.add_there(tracks, to) }
+}
+
+priv fn State.add_there(mut s: State, tracks: Vec<model.Track>, to: Whither) {
+    // Episodes and radios do not go into playlists.
+    let ids = [t.id.clone() for t in tracks if t.stream.is_empty()]
+    match to {
+        .Next => { s.out.push(.Deck(.AddAll { tracks: tracks.clone(), next: true })); s.say("Will play next") }
+        .Last => { s.out.push(.Deck(.AddAll { tracks: tracks.clone(), next: false })); s.say("Added to queue") }
+        .List(id) => if ids.is_empty() { s.say("There are no songs to add") } else { s.out.push(.Ask(.AddTo { playlist: id.clone(), tracks: ids })) }
+        .NewList { title, about, kind } => s.out.push(.Ask(.NewPlaylist { title: title.clone(), about: about.clone(), kind, tracks: ids }))
+    }
+}
+
+/// Says `text`, which comes in English unless it had holes to fill.
+pub fn State.say(mut s: State, text: str) {
+    s.toast = s.look.tr(text)
+    s.toast_left = 5
+}
+
+/// Asks what to offer for what is typed, one question at a time.
+priv fn State.suggest(mut s: State) {
+    let q = s.search.trim().clone()
+    if std.text.char_count(q) < 2 || deezer.link_of(q).is_some() { s.suggestions = []; return }
+    if s.suggesting || s.suggest_shut { return }
+    s.suggesting = true
+    s.out.push(.Ask(.Suggest(q)))
+}
+
+priv fn State.shut_suggestions(mut s: State) {
+    s.suggestions = []
+    s.suggest_shut = true
+}
+
+priv fn rank(q: model.Quality) -> u64 { match q { .Mp3_128 => 0, .Mp3_320 => 1, .Flac => 2 } }
+
+priv fn State.go(mut s: State, move p: model.Place, keep: bool) {
+    s.shut_suggestions()
+    if keep && p != s.place {
+        s.back.push(Left { place: s.place.clone(), scroll: std.num.min(s.scroll, s.max_scroll()), tall: s.tall, tab: s.tab, filter: s.filter.clone(), owned: s.owned, paged: s.paged.clone(), sort: s.sort })
+    }
+    if s.back.len() > 32 { let _ = s.back.remove(0) ?? Left {} }
+    if std.mem.replace(mut s.gather, .None) is .Some(_) && p != s.place { s.say("Nothing was added: you left the list before it had loaded") }
+    s.place = p.clone()
+    s.screen = .Main
+    s.page = .None
+    s.aside = .None
+    s.panel = .Closed
+    s.over = .Nothing
+    s.scroll = 0.0
+    s.tall = 0.0
+    s.moving = false
+    s.filter = ""
+    s.sort = .None
+    s.hits = []
+    s.heads = []
+    s.cards = []
+    s.owned = 0
+    s.tab = if p is .Taste { out, .. } { if out { 1 } else { 0 } } else { 0 }
+    s.paged = Map.new()
+    s.error = ""
+    s.loading = true
+    s.fetching_more = false
+    for k in s.missed { let _ = s.images.remove(k) }
+    s.missed = []
+    if p == .Account {
+        s.curve_text = "${s.curve}"
+        if s.account.is_none() { s.loading = false; return }
+    }
+    s.out.push(.Ask(.Look(p)))
+}
+
+/// To the page before, as it was left. Its rows may still have to come: `ask_more` goes on until they reach that far.
+priv fn State.go_back(mut s: State) {
+    let l = s.back.pop() catch { NotFound {} => return }
+    s.go(l.place.clone(), false)
+    s.scroll = l.scroll
+    s.tall = l.tall
+    s.tab = l.tab
+    s.filter = l.filter.clone()
+    s.owned = l.owned
+    s.sort = l.sort
+    s.paged = l.paged.clone()
+}
+
+priv fn all_cards(look: Look, p: model.Page) -> Vec<model.Card> {
+    let out: Vec<model.Card> = []
+    for sh in p.shelves { for c in move shelf_cards(look, sh) { out.push(move c) } }
+    out
+}
+
+/// Starts anywhere, in no order.
+priv fn State.play_mixed(mut s: State, tracks: Vec<model.Track>, move from: Option<model.Place>, total: u64) {
+    // The whole list goes, so that the player knows how much of it it has.
+    let can = [i for i in 0..tracks.len() if tracks[i].playable]
+    if can.is_empty() { s.say("There are no songs to play here"); return }
+    if !s.playing.shuffle { s.flip_shuffle() }
+    let now: u64 = std.perf.now_ns()
+    let at = can[now / 1000 % can.len()]
+    s.out.push(.Deck(.Play { tracks: tracks.clone(), at, from, total }))
+}
+
+priv fn State.fetch_to_play(mut s: State, move p: model.Place, mixed: bool) {
+    s.over = .Nothing
+    s.play_here = .Some(p.clone())
+    s.shuffle_here = mixed
+    s.out.push(.Ask(.Open { place: p, from: 0 }))
+}
+
+/// From the page it is on when it is on one, so that the rest follows.
+priv fn State.sing(mut s: State, t: model.Track) {
+    if s.playing.track is .Some(now) { if now.id == t.id { return } }
+    if s.panel == .Queue {
+        for i in 0..s.queue.len() { if s.queue[i].id == t.id { s.out.push(.Deck(.Jump { row: i })); return } }
+    }
+    if s.page is .Some(p) {
+        for i in 0..p.tracks.len() { if p.tracks[i].id == t.id { s.play(i); return } }
+    }
+    s.out.push(.Deck(.Play { tracks: [t.clone()], at: 0, from: .None, total: 1 }))
+}
+
+priv fn State.need_quick(mut s: State) {
+    if s.quick_tab == 1 && s.my_albums.is_empty() { s.out.push(.Ask(.Open { place: .Albums, from: 0 })) }
+    if s.quick_tab == 2 && s.my_artists.is_empty() { s.out.push(.Ask(.Open { place: .Artists, from: 0 })) }
+}
+
+priv fn State.play(mut s: State, at: u64) {
+    let .Some(p) = s.page else { return }
+    if at >= p.tracks.len() { return }
+    if !p.tracks[at].playable { s.say("This song is not available in your country"); return }
+    // The recommendations are read in order for their page: the queue cannot ask for more of them.
+    let alone = p.place is .Taste { .. }
+    // As they are listed: the queue follows what is on screen.
+    let order = s.order()
+    let row: u64 = 0
+    for i in 0..order.len() { if order[i] == at { row = i } }
+    s.out.push(.Deck(.Play { tracks: [p.tracks[i].clone() for i in order], at: row, from: if alone { .None } else { .Some(p.place.clone()) }, total: if alone { p.tracks.len() } else { p.total } }))
+}
+
+priv fn State.edit_list(mut s: State) {
+    let .Some(p) = s.page else { return }
+    let .Playlist(id) = p.place else { return }
+    if !p.mine { return }
+    let (id, name, about, kind) = (id.clone(), p.title.clone(), p.about.clone(), p.kind)
+    s.list_id = id
+    s.list_name = name
+    s.list_about = about
+    s.list_kind = kind
+    s.over = .NewList
+}
+
+/// The rows go at once. Deezer takes a song out by its id, so every copy of it goes.
+priv fn State.remove_song(mut s: State, playlist: str, track: str) {
+    s.out.push(.Ask(.RemoveFrom { playlist: playlist.clone(), tracks: [track.clone()] }))
+    let .Some(p) = s.page else { return }
+    if p.place != .Playlist(playlist.clone()) { return }
+    let page = p.clone()
+    page.tracks = [t.clone() for t in p.tracks if t.id != track]
+    page.total -= std.num.min(p.tracks.len() - page.tracks.len(), page.total)
+    s.page = .Some(page)
+    s.refilter()
+    // A stretch still on its way no longer fits, and is dropped: this may ask again.
+    s.ask_more()
+}
+
+priv fn State.seek(mut s: State, ms: u64) {
+    if s.playing.track.is_none() { return }
+    s.playing.at_ms = ms
+    s.out.push(.Deck(.Seek { ms }))
+}
+
+priv fn State.volume(mut s: State, v: f32) {
+    s.playing.volume = std.num.clamp(v, 0.0, 1.0)
+    s.out.push(.Deck(.Volume(s.playing.volume)))
+}
+
+priv fn State.flip_shuffle(mut s: State) {
+    s.playing.shuffle = !s.playing.shuffle
+    s.out.push(.Deck(.Shuffle(s.playing.shuffle)))
+}
+
+priv fn State.scroll_to(mut s: State, y: f32) {
+    s.scroll = std.num.clamp(y, 0.0, s.max_scroll())
+    s.ask_more()
+}
+
+/// Whether all of a long list is wanted, however far it is scrolled.
+priv fn State.needs_all(s: State) -> bool { !s.filter.is_empty() || s.sort.is_some() || s.gather.is_some() }
+
+/// The next stretch of a long list: when the end of what is here is near, or something has to see all of it.
+priv fn State.ask_more(mut s: State) {
+    if s.fetching_more || s.layout() != .Tracks { return }
+    let .Some(p) = s.page else { return }
+    let have = p.tracks.len()
+    if have >= p.total { return }
+    let (view, all) = s.list_view()
+    if !s.needs_all() && s.scroll + view * 3.0 < all { return }
+    s.fetching_more = true
+    s.out.push(.Ask(.Open { place: s.place.clone(), from: have }))
+}
+
+/// Puts a place in the library, or takes it out, everywhere it shows.
+priv fn State.keep(mut s: State, place: model.Place, on: bool) {
+    if on { let _ = s.kept.insert(place.clone()) } else { let _ = s.kept.remove(place) }
+    if std.mem.replace(mut s.page, .None) is .Some(page) {
+        if page.place == place { page.saved = on }
+        s.page = .Some(move page)
+    }
+    match place {
+        // Read again when "Quick access" next needs them.
+        .Album(_) => s.my_albums = []
+        .Artist(_) => s.my_artists = []
+        .Playlist(id) => if !on { s.mine = [p.clone() for p in s.mine if p.id != id] }
+        _ => {}
+    }
+}
+
+priv fn State.mark_loved(mut s: State, id: str, on: bool) {
+    s.hearts.insert(id.clone(), on)
+    for t in mut s.queue { if t.id == id { t.loved = on } }
+    if std.mem.replace(mut s.page, .None) is .Some(page) {
+        for t in mut page.tracks { if t.id == id { t.loved = on } }
+        s.page = .Some(move page)
+    }
+    if s.playing.track is .Some(t) {
+        if t.id == id {
+            let now = t.clone()
+            now.loved = on
+            s.playing.track = .Some(now)
+        }
+    }
+}
+
+priv fn State.ask_words(mut s: State) {
+    if s.panel != .Words { return }
+    let .Some(t) = s.playing.track else { return }
+    if t.id == s.lyrics_of { return }
+    s.lyrics_of = t.id.clone()
+    // An episode has none, and its number may be a song's.
+    if !t.stream.is_empty() { s.lyrics = .Some(.Missing); return }
+    s.lyrics = .None
+    s.words_scroll = 0.0
+    s.out.push(.Ask(.Words(t.id.clone())))
+}
+
+priv fn State.stop_waiting(mut s: State) {
+    if !s.waiting { return }
+    s.waiting = false
+    s.out.push(.Ask(.CancelSignIn))
+}
+
+/// Hands the queue of the last run to the player, once.
+priv fn State.resume_queue(mut s: State) {
+    if std.mem.replace(mut s.restore, .None) is .Some(q) {
+        let SavedQueue { tracks, at, from, total, got, ms } = q
+        s.out.push(.Deck(.Restore { tracks, at, from, total, got, ms }))
+    }
+}
+
+priv fn State.signed_out(mut s: State, why: str) {
+    s.restore = .None
+    s.waiting = false
+    s.account = .None
+    s.signing = false
+    s.again = false
+    s.why = s.look.tr(why)
+    s.screen = .SignIn
+    s.mine = []
+    s.my_albums = []
+    s.my_artists = []
+    s.kept = []
+    s.hearts = Map.new()
+    s.notices = []
+    s.draft = Draft {}
+    s.over = .Nothing
+    s.shut_suggestions()
+    s.panel = .Closed
+    s.page = .None
+    s.gather = .None
+    s.back = []
+}
+
+/// What the library thread says.
+pub fn State.hear(mut s: State, move n: model.News) {
+    match move n {
+        .SignedIn(a) => {
+            let mine = a.best
+            s.account = .Some(move a)
+            s.signing = false
+            s.again = false
+            s.waiting = false
+            // The plan caps what is asked for, not what the person chose: a better plan gets it back.
+            s.out.push(.Deck(.Quality(if rank(s.quality) > rank(mine) { mine } else { s.quality })))
+            s.resume_queue()
+            // The page first: they are answered one at a time.
+            let p = s.place.clone()
+            s.go(p, false)
+            s.out.push(.Ask(.Open { place: .Playlists, from: 0 }))
+            s.out.push(.Ask(.Notices))
+            // After the page: these are only for the hearts of the cards.
+            for mine in [model.Place.Albums, .Artists, .Podcasts] { s.out.push(.Ask(.Open { place: mine.clone(), from: 0 })) }
+        }
+        .SignedOut { why } => {
+            // Without a reason, the person asked for it; one that ran out keeps the queue for the way back.
+            let kept: Option<SavedQueue> = if why.is_empty() { .None } else { std.mem.replace(mut s.restore, .None) }
+            s.out.push(.Deck(if why.is_empty() { .SignedOut } else { .Expired }))
+            s.signed_out(why)
+            s.restore = kept
+        }
+        .Offline(why) => {
+            s.signing = false
+            // It may be the browser's sign-in that could not go on.
+            s.waiting = false
+            s.again = true
+            s.why = s.look.tr(why)
+        }
+        .Here(page) => {
+            if page.place == .Playlists {
+                s.mine = []
+                for sh in page.shelves { for p in sh.playlists { s.mine.push(p.clone()) } }
+            }
+            match page.place {
+                .Albums | .Artists | .Playlists | .Podcasts => for c in all_cards(s.look, page) { let _ = s.kept.insert(c.place.clone()) }
+                .Album(_) | .Artist(_) | .Playlist(_) | .Show(_) => if page.saved { let _ = s.kept.insert(page.place.clone()) } else { let _ = s.kept.remove(page.place) }
+                _ => {}
+            }
+            if page.place == .Albums { s.my_albums = all_cards(s.look, page) }
+            if page.place == .Artists { s.my_artists = all_cards(s.look, page) }
+            if s.play_here is .Some(p) {
+                if p == page.place {
+                    s.play_here = .None
+                    if s.shuffle_here {
+                        s.play_mixed(page.tracks, .Some(page.place.clone()), page.total)
+                    } else if page.tracks.is_empty() {
+                        s.say("There are no songs to play here")
+                    } else {
+                        s.out.push(.Deck(.Play { tracks: page.tracks.clone(), at: 0, from: .Some(page.place.clone()), total: page.total }))
+                    }
+                }
+            }
+            if page.mine {
+                for c in mut s.pins { if c.place == page.place { c.title = page.title.clone() } }
+            }
+            newest_first(mut page)
+            if page.own is .Some(own) {
+                // What was being written stays when only a switch went back.
+                let before: Option<Draft> = if s.page is .Some(p) { if p.own is .Some(o) { .Some(draft_of(o)) } else { .None } } else { .None }
+                if before.is_none() || before == .Some(s.draft.clone()) { s.draft = draft_of(own) }
+                if s.account is .Some(a) { if !own.name.is_empty() { s.account = .Some(model.Account { name: own.name.clone(), ..a.clone() }) } }
+            }
+            if page.place != s.place {
+                if s.aside is .Some(a) { if a.place == page.place { s.aside = .Some(move page) } }
+                return
+            }
+            let flow = page.place == .Flow && s.loading
+            s.page = .Some(move page)
+            s.loading = false
+            s.error = ""
+            s.refilter()
+            // A short first stretch leaves nothing to scroll, and scrolling is what asks for more.
+            if s.place is .Taste { .. } || s.needs_all() || s.scroll > 0.0 { s.ask_more() }
+            s.gathered()
+            if flow { s.play(0) }
+        }
+        .More { place, from, tracks } => {
+            let here = place == s.place
+            if here { s.fetching_more = false }
+            // The other list of the recommendations goes on filling: Deezer sends each stretch once.
+            let taken = if here { std.mem.replace(mut s.page, .None) } else { std.mem.replace(mut s.aside, .None) }
+            let .Some(page) = move taken else { return }
+            // Songs may have been taken out of the recommendations since; what comes next is the same.
+            let fits = page.place == place && (from == page.tracks.len() || place is .Taste { .. })
+            if fits {
+                if tracks.is_empty() { page.total = from }
+                for t in move tracks { page.tracks.push(move t) }
+                newest_first(mut page)
+            }
+            if here { s.page = .Some(move page) } else { s.aside = .Some(move page) }
+            if !here { return }
+            if fits { s.refilter() }
+            // One that no longer fits was asked before a song left the list: with a filter on, ask again.
+            if place is .Taste { .. } || s.needs_all() || s.scroll > s.max_scroll() { s.ask_more() }
+            s.gathered()
+        }
+        .Words { track, words } => {
+            if track == s.lyrics_of { s.lyrics = .Some(move words) }
+        }
+        .Refilled { place, from, tracks, total } => s.out.push(.Deck(.Refilled { place, from, tracks, total }))
+        .Suggested { of, words } => {
+            s.suggesting = false
+            if s.suggest_shut { return }
+            // For a text that is no longer there: ask again for the one that is.
+            if of != s.search.trim() { s.suggest(); return }
+            s.suggestions = words.clone()
+        }
+        .Go(p) => s.go(p, true)
+        .Notices(list) => s.notices = list
+        .Loved { track, on } => s.mark_loved(track, on)
+        .Saved { place, on } => s.keep(place, on)
+        .Deleted(id) => {
+            let gone: model.Place = .Playlist(id.clone())
+            s.mine = [p.clone() for p in s.mine if p.id != id]
+            s.pins = [c.clone() for c in s.pins if c.place != gone]
+            s.back = [l.clone() for l in s.back if l.place != gone]
+            if s.place == gone {
+                // Back must not lead to where this already is.
+                if !s.back.is_empty() && s.back[s.back.len() - 1].place == .Playlists { let _ = s.back.pop() ?? Left {} }
+                s.go(.Playlists, false)
+            }
+        }
+        .Raise => s.hidden = false
+        .Done(text) => s.say(text)
+        .Failed { place, why } => {
+            s.signing = false
+            // The browser sign-in failed or ran out of time.
+            if place.is_none() { s.waiting = false }
+            s.fetching_more = false
+            if place == .Some(s.place.clone()) { s.gather = .None }
+            why = s.look.tr(why)
+            if place == s.play_here { s.play_here = .None }
+            if place is .Some(p) {
+                if p == s.place && (s.page.is_none() || s.loading) { s.page = .None; s.loading = false; s.error = why; return }
+            }
+            if s.screen == .SignIn { s.why = why } else { s.say(why) }
+        }
+    }
+}
+
+/// What the player thread says.
+pub fn State.told(mut s: State, move t: model.Told) {
+    match move t {
+        .Now(p) => {
+            s.playing = move p
+            if s.playing.track is .Some(track) {
+                let now = track.clone()
+                now.loved = s.hearts.get(track.id) ?? track.loved
+                s.playing.track = .Some(now)
+            }
+            s.ask_words()
+        }
+        .Queue { tracks, at } => {
+            // Rows may have come or gone under a dragged one.
+            if tracks.len() != s.queue.len() { s.drag = .None }
+            s.queue = tracks
+            for track in mut s.queue { track.loved = s.hearts.get(track.id) ?? track.loved }
+            s.queue_at = at
+        }
+        .Short { place, from } => s.out.push(.Ask(.Refill { place, from }))
+        .Trouble(why) => s.say(why)
+        .Broke { title, why, with } => s.say(s.look.fill("Could not play “{}”: {}", [title, s.look.fill(why, [with])]))
+    }
+}

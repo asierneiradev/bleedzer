@@ -1,0 +1,533 @@
+namespace bleedzer.render
+
+/// The state behind a screen's name.
+priv fn scene(name: str) -> bleedzer.State {
+    let s = bleedzer.State {}
+    s.tray = true
+    if name == "waiting" { s.waiting = true }
+    if name == "offline" { s.again = true; s.why = "No connection to Deezer." }
+    if name == "signin" || name == "waiting" || name == "offline" { return s }
+    s.place = match name {
+        "search" => .Search("beacon"), "nothing" => .Search("nothing"), "album" | "albummenu" => .Album("1"), "person" => .Profile("77"), "artist" => .Artist("2"), "playlist" | "listmenu" | "editlist" | "deletelist" | "removemenu" => .Playlist("0")
+        "loved" => .Loved, "albums" => .Albums, "artists" => .Artists, "playlists" | "newlist" => .Playlists, "podcasts" => .Podcasts, "show" | "showmenu" => .Show("1"), "sorted" => .Loved, "explore" => .Channel("channels/explore"), "menu" => .Loved, "history" => .History, "settings" | "options" | "guestsettings" | "settingserror" | "country" | "dropdevice" => .Account, "me" => .Profile(""), "taste" => .Taste { artists: false, out: false }, "tasteout" => .Taste { artists: false, out: true }, "tasteartists" => .Taste { artists: true, out: false }, _ => .Home
+    }
+    if s.place is .Search(q) { s.search = q.clone() }
+    if name == "guest" || name == "preview" {
+        s.screen = .Main
+        s.place = .Album("3")
+        s.page = .Some(bleedzer.pretend_page(.Album("3")))
+    } else {
+        if name == "guestsettings" { bleedzer.on(mut s, .Nav(.Account), mut ui.Cmds.new()) } else { s.hear(.SignedIn(bleedzer.pretend_account())) }
+        answer_all(mut s)
+    }
+    if name != "guest" {
+        s.pretend_answer(.Deck(.Play { tracks: bleedzer.pretend_page(.Loved).tracks.slice(0, 40), at: 2, from: .Some(.Loved), total: 40 }))
+        s.playing.at_ms = 58000
+    }
+    if name == "queue" || name == "drag" { s.panel = .Queue }
+    if name == "folded" { s.folded = true }
+    if name == "shut" { s.shut_quick = true }
+    let over: bleedzer.Over = match name {
+        "volume" | "muted" => .Volume, "audio" => .Audio, "profile" => .Profile, "newlist" => .NewList, "quick" => .Quick, "bell" => .Bell, "pinmenu" => .PinMenu { place: .Flow, x: 209.0, y: 400.0 }, "theme" => .Theme
+        "menu" => .Song { track: bleedzer.pretend_page(.Loved).tracks[2].clone(), x: 700.0, y: 560.0 }
+        "addto" => .AddTo { what: .Song(bleedzer.pretend_page(.Loved).tracks[2].clone()), x: 0.0, y: 0.0 }
+        "listmenu" | "albummenu" | "showmenu" => .PageMenu { x: 540.0, y: 400.0 }
+        "country" => .Pick { country: true }
+        "options" => .Options { of: .Quality, x: 829.0, y: 350.0 }
+        "dropdevice" => .DropDevice { id: "1", name: "Pixel - Android" }
+        "deletelist" => .DeleteList { id: "0", name: "Night driving" }
+        "removemenu" => .Song { track: bleedzer.pretend_page(.Playlist("0")).tracks[2].clone(), x: 700.0, y: 300.0 }
+        _ => .Nothing
+    }
+    bleedzer.on(mut s, .Over(over), mut ui.Cmds.new())
+    if name == "quick" { bleedzer.on(mut s, .Pin(s.quick_cards()[1].clone()), mut ui.Cmds.new()) }
+    if name == "sorted" { bleedzer.on(mut s, .Sort(.Artist), mut ui.Cmds.new()) }
+    if name == "drag" { s.drag = .Some(bleedzer.Drag { row: 3, to: 6 }) }
+    if name == "muted" { bleedzer.on(mut s, .Mute, mut ui.Cmds.new()) }
+    if name == "editlist" { bleedzer.on(mut s, .EditList, mut ui.Cmds.new()) }
+    if name == "words" { bleedzer.on(mut s, .Show(.Words), mut ui.Cmds.new()) }
+    if name == "suggest" { bleedzer.on(mut s, .SearchTyped("beacon"), mut ui.Cmds.new()) }
+    answer_all(mut s)
+    if name == "toast" { s.say("Added to queue") }
+    if name == "settingserror" { s.tab = 1 }
+    if name == "settingserror" || name == "error" { s.page = .None; s.error = "No connection to Deezer." }
+    if name == "loading" { s.page = .None; s.loading = true }
+    if name == "empty" { s.page = .Some(model.Page { place: s.place.clone(), title: "New playlist" }) }
+    s
+}
+
+priv fn answer_all(mut s: bleedzer.State) {
+    while !s.out.is_empty() {
+        let batch = std.mem.replace(mut s.out, [])
+        for o in move batch { s.pretend_answer(move o) }
+    }
+}
+
+priv fn frame(s: bleedzer.State) -> u64 {
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 960.0, 620.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    w.node_count()
+}
+
+test "every screen draws, and the long list declares only what fits" {
+    for name in ["signin", "waiting", "offline", "home", "search", "nothing", "album", "artist", "playlist", "loved", "albums", "artists", "playlists", "podcasts", "show", "explore", "folded", "volume", "audio", "profile", "settings", "newlist", "quick", "menu", "addto", "queue", "words", "guest", "preview", "toast", "error", "loading", "empty", "listmenu", "editlist", "deletelist", "removemenu", "history", "suggest", "bell", "me", "taste", "tasteout", "tasteartists", "theme", "pinmenu", "shut", "guestsettings", "settingserror", "country", "dropdevice", "albummenu", "showmenu", "person", "sorted", "drag", "muted"] {
+        let s = scene(name)
+        s.width = 960.0
+        s.height = 620.0
+        assert frame(s) > 5
+    }
+    assert frame(scene("loved")) < 400
+}
+
+priv fn press(mut s: bleedzer.State, key: ui.KeyIn, mods: ui.Mods, into: Option<ui.Id>) {
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    if into is .Some(id) {
+        let .Some(r) = w.rect_of(id) else { assert false; return }
+        for ev in [ui.Input.Down { x: r.x + 8.0, y: r.y + 8.0 }, ui.Input.Up { x: r.x + 8.0, y: r.y + 8.0 }] {
+            w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+                bleedzer.on(mut a, move m, mut cmds)
+                cmds
+            })
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        }
+        assert w.focused() == id
+    }
+    w.input_with(mut s, .Key { key, mods }, bleedzer.draw, { mut a, move m, move cmds =>
+        bleedzer.on(mut a, move m, mut cmds)
+        cmds
+    })
+}
+
+test "shortcuts work, and not while a field is being typed in" {
+    let s = scene("home")
+    press(mut s, .Char { ch: 'q' }, ui.Mods {}, .None)
+    assert s.panel == .Queue
+    press(mut s, .Escape, ui.Mods {}, .None)
+    for key in [ui.KeyIn.Space, ui.KeyIn.Left, ui.KeyIn.Char { ch: 'l' }] {
+        press(mut s, key, ui.Mods {}, .Some(bleedzer.search_id()))
+    }
+    assert s.panel == .Closed && s.out.is_empty()
+    press(mut s, .Left, ui.Mods { cmd: true }, .Some(bleedzer.search_id()))
+    assert s.out.is_empty()
+}
+
+test "Ctrl+K puts the caret in the search field" {
+    let s = scene("home")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, bleedzer.draw, { mut a, move m, move cmds =>
+        bleedzer.on(mut a, move m, mut cmds)
+        cmds
+    })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    assert w.focused() == bleedzer.search_id()
+}
+
+test "Escape closes what floats, and so does a press outside it but not one inside" {
+    for name in ["newlist", "quick", "menu", "profile", "audio", "listmenu", "editlist", "deletelist", "removemenu", "bell", "theme", "pinmenu", "country", "dropdevice"] {
+        let s = scene(name)
+        press(mut s, .Escape, ui.Mods {}, .None)
+        assert s.over is .Nothing
+    }
+    let s = scene("theme")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let over = ui.key("root").child("over")
+    let .Some(r) = w.rect_of(over.child("sheet")) else { assert false; return }
+    for (x, open) in [(r.x + 30.0, true), (r.x - 30.0, false)] {
+        for ev in [ui.Input.Down { x, y: r.y + 20.0 }, ui.Input.Up { x, y: r.y + 20.0 }] {
+            w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+                bleedzer.on(mut a, move m, mut cmds)
+                cmds
+            })
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        }
+        assert (s.over is .Theme) == open
+    }
+}
+
+test "the dots of a song open its menu beside them" {
+    let s = scene("loved")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let now = ui.key("root").child("all").child("bar").child("now").child("add")
+    let .Some(r) = w.rect_of(now) else { assert false; return }
+    for ev in [ui.Input.Move { x: r.x + 8.0, y: r.y + 8.0 }, ui.Input.Down { x: r.x + 8.0, y: r.y + 8.0 }, ui.Input.Up { x: r.x + 8.0, y: r.y + 8.0 }] {
+        w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    }
+    let .AddTo { x, y, .. } = s.over else { assert false; return }
+    assert x == r.x + 16.0 && y == r.y + 32.0
+    // Again without moving the pointer, which is still over the button.
+    bleedzer.on(mut s, .Over(.Nothing), mut ui.Cmds.new())
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    for ev in [ui.Input.Down { x: r.x + 8.0, y: r.y + 8.0 }, ui.Input.Up { x: r.x + 8.0, y: r.y + 8.0 }] {
+        w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    }
+    let .AddTo { x, y, .. } = s.over else { assert false; return }
+    assert x == r.x + 16.0 && y == r.y + 32.0
+}
+
+test "a press on a line of the words takes the song there, except in a preview" {
+    for preview in [false, true] {
+        let s = scene("words")
+        s.playing.preview = preview
+        let .Some(.Timed(lines)) = s.lyrics else { assert false; return }
+        let before = s.playing.at_ms
+        let next = bleedzer.verse_at(lines, before) + 1
+        let want = lines[next].ms
+        let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        let line = ui.key("root").child("all").child("full").child("body").child("words").index(next)
+        let .Some(r) = w.rect_of(line) else { assert false; return }
+        for ev in [ui.Input.Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, ui.Input.Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }] {
+            w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+                bleedzer.on(mut a, move m, mut cmds)
+                cmds
+            })
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        }
+        assert s.playing.at_ms == (if preview { before } else { want })
+    }
+}
+
+test "each tab of the settings shows its own, and trying again stays in it" {
+    let s = scene("settings")
+    s.width = 960.0
+    s.height = 620.0
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 960.0, 620.0)
+    let sh = ui.FakeShell {}
+    let inside = ui.key("root").child("all").child("top").child("main").child("account").child("list").child("all").child("in")
+    for (tab, key) in [(0u64, "sound"), (1, "who"), (2, "country"), (3, "optins"), (4, "devices"), (9, "devices")] {
+        bleedzer.on(mut s, .Tab(tab), mut ui.Cmds.new())
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        for k in ["sound", "who", "country", "optins", "devices"] { assert w.rect_of(inside.child(k)).is_some() == (k == key) }
+    }
+    bleedzer.on(mut s, .Tab(1), mut ui.Cmds.new())
+    bleedzer.on(mut s, .Retry, mut ui.Cmds.new())
+    assert s.tab == 1 && s.place == .Account
+}
+
+test "a selector opens under itself, and choosing sets and closes it" {
+    let s = scene("settings")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let sound = ui.key("root").child("all").child("top").child("main").child("account").child("list").child("all").child("in").child("sound")
+    let sheet = ui.key("root").child("over").child("sheet")
+    // The second quality, and the curve that is written.
+    for (at, row) in [(sound.child("quality").child("pick"), "o1"), (sound.child("curve").child("pick"), "o1")] {
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        let .Some(button) = w.rect_of(at) else { assert false; return }
+        press_at(mut s, mut w, button)
+        assert s.over is .Options { .. }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        let (.Some(menu), .Some(line)) = (w.rect_of(sheet), w.rect_of(sheet.child(row))) else { assert false; return }
+        assert (menu.x - button.x).abs() < 1.0 && menu.y > button.y + button.h && menu.y < button.y + button.h + 10.0
+        press_at(mut s, mut w, line)
+        assert s.over is .Nothing
+    }
+    assert s.quality == .Mp3_320 && s.curve_own
+    w.invalidate()
+    for _ in 0..2 { let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw) }
+    assert w.focused() == bleedzer.curve_id()
+}
+
+priv fn press_at(mut s: bleedzer.State, mut w: ui.Scene<bleedzer.Msg>, r: ui.Rect) {
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    let events: Vec<ui.Input> = [.Move { x, y }, .Down { x, y }, .Up { x, y }]
+    for e in events {
+        w.input_with(mut s, e.clone(), bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+    }
+}
+
+test "lyrics without times scroll to their last line" {
+    let s = scene("words")
+    s.width = 1280.0
+    s.height = 620.0
+    s.lyrics = .Some(.Plain(std.text.join(["one line" for _ in 0..60], "\n")))
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 620.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    w.input_with(mut s, .Wheel { x: 900.0, y: 300.0, dx: 0.0, dy: 90000.0 }, bleedzer.draw, { mut a, move m, move cmds =>
+        bleedzer.on(mut a, move m, mut cmds)
+        cmds
+    })
+    assert s.moving && s.words_scroll > 0.0 && s.words_scroll == s.words_view().1
+}
+
+test "the wheel scrolls the lists" {
+    for name in ["loved", "playlists", "queue", "home", "settings", "guestsettings", "artist", "explore"] {
+        let s = scene(name)
+        s.width = 1280.0
+        s.height = 620.0
+        let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 620.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        let before = s.scroll + s.queue_scroll
+        w.input_with(mut s, .Wheel { x: 900.0, y: 400.0, dx: 0.0, dy: 60.0 }, bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+        let once = s.scroll + s.queue_scroll
+        assert once > before && s.moving
+        // Again with the bar over it, and as far as it goes.
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        w.input_with(mut s, .Wheel { x: 900.0, y: 400.0, dx: 0.0, dy: 90000.0 }, bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+        assert s.scroll + s.queue_scroll > once
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        for key in ["shelves", "account"] {
+            let page = ui.key("root").child("all").child("top").child("main").child(key).child("list")
+            let (.Some(box), .Some(all)) = (w.rect_of(page), w.rect_of(page.child("all"))) else { continue }
+            assert (all.y + all.h - box.y - box.h).abs() < 1.0
+        }
+        bleedzer.on(mut s, .Still(s.moves - 1), mut ui.Cmds.new())
+        assert s.moving
+        bleedzer.on(mut s, .Still(s.moves), mut ui.Cmds.new())
+        assert !s.moving
+    }
+}
+
+test "the sidebar scrolls as far as its last playlist, under a heading that stays" {
+    let s = scene("home")
+    s.height = 620.0
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 620.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let list = ui.key("root").child("all").child("top").child("side").child("all").child("list")
+    let moves: Vec<(f32, bool)> = [(130.0, false), (9000.0, true)]
+    for (by, end) in moves {
+        w.input_with(mut s, .Wheel { x: 100.0, y: 400.0, dx: 0.0, dy: by }, bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+        let (.Some(box), .Some(pin), .Some(mine)) = (w.rect_of(list), w.rect_of(list.child("pin")), w.rect_of(list.child("mine"))) else { assert false; return }
+        assert s.side_moving && pin.y == box.y && box.h == s.side_view().0
+        assert (mine.y + mine.h == box.y + box.h) == end
+    }
+}
+
+test "suggestions leave the focus in the search field, and Escape closes only them" {
+    let s = scene("album")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, bleedzer.draw, { mut a, move m, move cmds =>
+        bleedzer.on(mut a, move m, mut cmds)
+        cmds
+    })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    s.search = "faro"
+    s.suggestions = ["faro", "faro en directo"]
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    assert w.focused() == bleedzer.search_id()
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, bleedzer.draw, { mut a, move m, move cmds =>
+        bleedzer.on(mut a, move m, mut cmds)
+        cmds
+    })
+    assert s.suggestions.is_empty() && s.place == .Album("1")
+}
+
+/// The pointer over the middle of what `id` names.
+priv fn pointer_at(name: str, id: ui.Id) -> Option<ui.PointerCursor> {
+    let s = scene(name)
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let .Some(r) = w.rect_of(id) else { return .None }
+    let shown = std.sync.Atomic.new(ui.PointerCursor.Default.raw())
+    w.input_with(mut s, .Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, { s, mut v => shown.store(bleedzer.draw_all(s, mut v).raw(), .Relaxed) }, { mut a, move m, move cmds =>
+        bleedzer.on(mut a, move m, mut cmds)
+        cmds
+    })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => shown.store(bleedzer.draw_all(s, mut v).raw(), .Relaxed) })
+    ui.PointerCursor.from_raw(shown.load(.Relaxed))
+}
+
+test "the pointer is a hand over buttons, a bar over fields and an arrow elsewhere" {
+    let root = ui.key("root")
+    let main = root.child("all").child("top").child("main")
+    let sheet = root.child("over").child("sheet")
+    assert pointer_at("home", main.child("strip").child("me")) == .Some(.Pointer)
+    assert pointer_at("home", root.child("all").child("top").child("side").child("top").child("explore")) == .Some(.Pointer)
+    assert pointer_at("home", main.child("strip").child("air")) == .Some(.Default)
+    assert pointer_at("home", bleedzer.search_id()) == .Some(.Text)
+    assert pointer_at("loved", main.child("body").child("list").child("head").child("acts").child("filter").child("f")) == .Some(.Text)
+    assert pointer_at("signin", root.child("all").child("login").child("paste").child("arl")) == .Some(.Text)
+    assert pointer_at("newlist", sheet.child("in").child("name")) == .Some(.Text)
+    let settings = main.child("account").child("list").child("all").child("in")
+    assert pointer_at("settings", settings.child("sound").child("name")) == .Some(.Default)
+    // What takes the wheel is no button.
+    let side = root.child("all").child("top").child("side")
+    assert pointer_at("home", side.child("top").child("logo").child("t")) == .Some(.Default)
+    assert pointer_at("loved", main.child("body").child("list").child("head").child("columns").child("t")) == .Some(.Pointer)
+    assert pointer_at("explore", main.child("shelves").child("list").child("all").child("top")) == .Some(.Default)
+    // Further down than the window shows, so only that the ids are those of the fields.
+    let s = scene("settings")
+    bleedzer.on(mut s, .CurveOwn, mut ui.Cmds.new())
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, bleedzer.draw)
+    assert w.rect_of(bleedzer.curve_id()).is_some()
+    bleedzer.on(mut s, .Tab(1), mut ui.Cmds.new())
+    w.invalidate()
+    let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, bleedzer.draw)
+    for f in ["name", "born"] { assert w.rect_of(settings.child("who").child(f).child("f")).is_some() }
+}
+
+test "typing goes on in the search field while suggestions show, and a press outside closes them" {
+    let s = scene("home")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let .Some(r) = w.rect_of(bleedzer.search_id()) else { assert false; return }
+    let (x, y) = (r.x + 20.0, r.y + 20.0)
+    let events: Vec<ui.Input> = [.Move { x, y }, .Down { x, y }, .Up { x, y }, .Commit { text: "fa" }, .Commit { text: "r" }, .Commit { text: "o" }, .Down { x: 1000.0, y: 500.0 }, .Up { x: 1000.0, y: 500.0 }]
+    for i in 0..events.len() {
+        w.input_with(mut s, events[i].clone(), bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+        answer_all(mut s)
+        for _ in 0..3 { w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw) }
+        if i > 2 && i < 6 { assert w.focused() == bleedzer.search_id() && !s.suggestions.is_empty() }
+    }
+    assert s.search == "faro" && s.suggestions.is_empty() && s.place == .Home
+}
+
+test "under the pointer a quick row shows its label, its player and its dots, and a section folds by its name" {
+    let s = scene("home")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let quick = ui.key("root").child("all").child("top").child("side").child("all").child("list").child("quick")
+    let row = quick.child("q0")
+    let .Some(r) = w.rect_of(row) else { assert false; return }
+    assert s.quick_y(0) == r.y && w.rect_of(row.child("dots")).is_none()
+    w.input_with(mut s, .Move { x: r.x + 100.0, y: r.y + 20.0 }, bleedzer.draw, { mut a, move m, move cmds =>
+        bleedzer.on(mut a, move m, mut cmds)
+        cmds
+    })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    assert w.rect_of(row.child("dots")).is_some() && w.rect_of(row.child("art").child("o").child("play")).is_some() && w.rect_of(ui.key("root").child("tip")).is_some()
+    let .Some(name) = w.rect_of(quick.child("head").child("t")) else { assert false; return }
+    for ev in [ui.Input.Move { x: name.x + 8.0, y: name.y + 8.0 }, ui.Input.Down { x: name.x + 8.0, y: name.y + 8.0 }, ui.Input.Up { x: name.x + 8.0, y: name.y + 8.0 }] {
+        w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    }
+    assert s.shut_quick && w.rect_of(row).is_none()
+}
+
+test "what has just happened shows over the queue and the lyrics, and takes neither the focus nor the presses" {
+    for name in ["queue", "words", "home"] {
+        let s = scene(name)
+        s.say("Added to queue")
+        let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+        let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, bleedzer.draw)
+        assert w.rect_of(ui.key("root").child("toast").child("in")).is_some()
+    }
+    let s = scene("home")
+    s.say("Added to queue")
+    press(mut s, .Char { ch: 'x' }, ui.Mods {}, .Some(bleedzer.search_id()))
+}
+
+test "a button says its name once the pointer rests on it, inside the window, and not after a press" {
+    let s = scene("home")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let at = ui.key("root").child("all").child("bar").child("tools").child("audio")
+    let .Some(r) = w.rect_of(at) else { assert false; return }
+    let name = ui.key("root").child("hint").child("in")
+    let (x, y) = (r.x + 8.0, r.y + 8.0)
+    w.input_with(mut s, .Move { x, y }, bleedzer.draw, { mut a, move m, move cmds =>
+        bleedzer.on(mut a, move m, mut cmds)
+        cmds
+    })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    assert s.tips == 1 && w.rect_of(name).is_none()
+    bleedzer.on(mut s, .HintDue(1), mut ui.Cmds.new())
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let .Some(t) = w.rect_of(name) else { assert false; return }
+    assert t.x >= 0.0 && t.x + t.w <= 1280.0 && t.y + t.h <= r.y
+    for ev in [ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+        w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+    }
+    assert s.over is .Audio && s.tip.is_none()
+}
+
+test "a row of the queue is dragged by its grip, and moved with the arrows" {
+    let s = scene("queue")
+    s.queue_scroll = 0.0
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let title = s.queue[3].title.clone()
+    let .Some(r) = w.rect_of(bleedzer.grip_id(3)) else { assert false; return }
+    let (x, y) = (r.x + 8.0, r.y + 20.0)
+    for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Move { x, y: y + 60.0 }, ui.Input.Move { x, y: y + 112.0 }, ui.Input.Up { x, y: y + 112.0 }] {
+        w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+            bleedzer.on(mut a, move m, mut cmds)
+            cmds
+        })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    }
+    answer_all(mut s)
+    assert s.drag.is_none() && s.queue[5].title == title
+    let was = s.queue[2].title.clone()
+    press(mut s, .Down, ui.Mods {}, .Some(bleedzer.grip_id(2)))
+    answer_all(mut s)
+    assert s.queue[3].title == was
+}
+
+test "the name under an album leads to its artist" {
+    let s = scene("album")
+    let w = ui.Scene.open<bleedzer.Msg>(1024, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bleedzer.draw)
+    let (x, y): (f32, f32) = (600.0, 0.0)
+    let found = false
+    // The header grows with its texts, so the name is looked for down the page.
+    for i in 0..40 {
+        if found { break }
+        y = 160.0 + i.to_f32() * 8.0
+        for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+            w.input_with(mut s, ev, bleedzer.draw, { mut a, move m, move cmds =>
+                bleedzer.on(mut a, move m, mut cmds)
+                cmds
+            })
+        }
+        found = s.place is .Artist(_)
+    }
+    assert found
+}

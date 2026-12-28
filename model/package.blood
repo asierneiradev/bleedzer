@@ -1,0 +1,2 @@
+/// What every other package talks in. No I/O, no dependencies.
+Package { name: "model", caps: [] }

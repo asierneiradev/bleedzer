@@ -1,0 +1,54 @@
+namespace bleedzer
+
+test "a Deezer picture is asked for at the size it is shown" {
+    assert sized("https://e-cdns-images.dzcdn.net/images/cover/ab12/250x250-000000-80-0-0.jpg", 80) == "https://e-cdns-images.dzcdn.net/images/cover/ab12/80x80-000000-80-0-0.jpg"
+    assert sized("https://example.org/a.jpg", 80) == "https://example.org/a.jpg"
+}
+
+test "a cache file name holds no path" {
+    assert cache_name("https://a.b/../c.jpg") == "https___a_b____c_jpg"
+}
+
+test "a picture that does not decode is nothing, and one that does comes out at the size asked" {
+    assert shrink([1, 2, 3], 4).is_none()
+    let src = image.Image { w: 8, h: 8, pixels: Vec.filled(8 * 8 * 4, 200) }
+    let png = image.png_encode(src) catch { _ => { assert false; return } }
+    let .Some(px) = shrink(png, 4) else { assert false; return }
+    assert px.len() == 4 * 4 * 4
+}
+
+test "a round picture loses its corners and keeps its middle and edges" {
+    let px: Vec<u8> = Vec.filled(20 * 20 * 4, 255)
+    round_off(mut px, Want { url: "", size: 20, round: true })
+    assert px[3] == 0 && px[(10 * 20 + 10) * 4 + 3] == 255 && px[10 * 4 + 3] > 200 && px[0] == 255
+}
+
+test "several hands answer every picture asked for, once, and stop when the inbox closes" {
+    let wants = std.sync.Channel.new<Want>(0)
+    let painted = std.sync.Channel.new<Painted>(0)
+    for i in 0..40 { let _ = wants.try_send(Want { url: "none $i", size: 4 }) }
+    wants.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Http.Live } { cover_on(wants, painted, { => () }) }
+    let seen: std.Set<str> = []
+    let n: u64 = 0
+    while painted.try_recv() is .Ok(p) { let _ = seen.insert(p.url.clone()); n += 1 }
+    assert n == 40 && seen.len() == 40
+    wants.release()
+    painted.release()
+}
+
+/// `n` pixels of one colour after those of `into`.
+priv fn paint(mut into: Vec<u8>, n: u64, r: u8, g: u8, b: u8) {
+    for _ in 0..n { into.push(r); into.push(g); into.push(b); into.push(255) }
+}
+
+test "the tint is the strong colour of a cover, never too light for white words" {
+    let mostly_grey: Vec<u8> = []
+    paint(mut mostly_grey, 700, 30, 30, 30)
+    paint(mut mostly_grey, 140, 150, 20, 20)
+    assert tint_of(mostly_grey) == ui.Color.srgb(150, 20, 20, 1.0)
+    let white: Vec<u8> = []
+    paint(mut white, 700, 255, 255, 255)
+    assert tint_of(white) == ui.Color.srgb(81, 81, 81, 1.0)
+    assert tint_of([]) == black()
+}

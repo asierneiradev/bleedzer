@@ -1,0 +1,143 @@
+/// The pictures: fetched, kept on disk, decoded and shrunk off the window's thread.
+namespace bleedzer
+
+priv const MAX_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_PIXELS: u64 = 4 * 1024 * 1024
+
+/// The same Deezer picture at `px` pixels square; any other address as it is.
+pub fn sized(url: str, px: u64) -> str {
+    if !url.contains("dzcdn.net/images/") { return url.clone() }
+    let parts = url.split("/")
+    let last = parts[parts.len() - 1].split("-")
+    if last.len() < 2 || !last[0].contains("x") { return url.clone() }
+    last[0] = "${px}x$px"
+    parts[parts.len() - 1] = std.text.join(last, "-")
+    std.text.join(parts, "/")
+}
+
+/// The file name a picture's address is kept under.
+pub fn cache_name(url: str) -> str {
+    let name = std.bytes.Bytes.new()
+    let from = if url.len() > 200 { url.len() - 200 } else { 0 }
+    for i in from..url.len() {
+        let c = url.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        name.push_byte(if plain { c } else { '_' })
+    }
+    name.to_str() catch { std.Malformed => "picture" }
+}
+
+/// RGBA8 `px` square from a picture file, or nothing.
+pub fn shrink(bytes: [u8], px: u64) -> Option<Vec<u8>> {
+    try {
+        let full = image.decode(bytes, image.Caps { max_pixels: MAX_PIXELS })?
+        let small = image.resize(full, px.to_u32(), px.to_u32())?
+        .Some(small.pixels.clone())
+    } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+}
+
+priv fn kept(file: str, px: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { shrink(std.sys.Fs.read(file)?, px) } catch { std.sys.IoError => .None }
+}
+
+priv fn keep(dir: str, file: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(file, bytes)?
+        true
+    } catch { std.sys.IoError => false }
+}
+
+priv fn fetch(url: str, px: u64, dir: str) -> Option<Vec<u8>> needs { net.Http, std.sys.Fs } {
+    if !url.starts_with("https://") { return .None }
+    let address = sized(url, px)
+    let file = std.path.join(dir, cache_name(address))
+    if kept(file, px) is .Some(p) { return .Some(p) }
+    try {
+        let got = net.Http.send(net.Request { method: "GET", url: address, headers: [], body: [] })?
+        if got.status != 200 || got.body.len() > MAX_BYTES { return .None }
+        let out = shrink(got.body, px)
+        if out.is_some() {
+            // shortcut: the disk cache is never trimmed; add a size limit if it grows past a few hundred MB.
+            // A cover that cannot be kept is fetched again next time.
+            let _ = keep(dir, file, got.body)
+        }
+        out
+    } catch { net.Failed => .None }
+}
+
+/// Cuts the corners off a square picture. They are cut in the picture itself: the window cuts to a
+/// rounded box only by the part of it that shows, which spoils a circle that is half scrolled away.
+pub fn round_off(mut rgba: Vec<u8>, w: Want) {
+    let side = w.size
+    let half = side.to_f32() / 2.0
+    if rgba.len() != side * side * 4 { return }
+    let r = if w.round { half } else if w.size == THUMB { half * 0.34 } else if w.size == CARD { half * 0.1 } else { half * 0.12 }
+    for y in 0..side {
+        for x in 0..side {
+            let dx = std.num.max(std.num.max(half - x.to_f32() - 0.5, x.to_f32() + 0.5 - half) - (half - r), 0.0)
+            let dy = std.num.max(std.num.max(half - y.to_f32() - 0.5, y.to_f32() + 0.5 - half) - (half - r), 0.0)
+            let past = (dx * dx + dy * dy).sqrt() - r
+            if past > -0.5 {
+                let i = (y * side + x) * 4 + 3
+                rgba[i] = (rgba[i].to_f32() * std.num.clamp(0.5 - past, 0.0, 1.0)).to_u8()
+            }
+        }
+    }
+}
+
+/// The colour that stands out most in a picture, dark enough for white words on it.
+pub fn tint_of(rgba: Vec<u8>) -> ui.Color {
+    // Twelve hues, and all the greys together; the strong colours weigh more.
+    let sums: [(f32, f32, f32, f32); 13] = [(0.0, 0.0, 0.0, 0.0); 13]
+    let i: u64 = 0
+    while i + 3 < rgba.len() {
+        let (r, g, b) = (light(rgba[i]), light(rgba[i + 1]), light(rgba[i + 2]))
+        let (hr, hg, hb) = (rgba[i].to_f32() / 255.0, rgba[i + 1].to_f32() / 255.0, rgba[i + 2].to_f32() / 255.0)
+        let most = std.num.max(std.num.max(hr, hg), hb)
+        let strong = most - std.num.min(std.num.min(hr, hg), hb)
+        // One pixel in seven is plenty, and does not fall into step with the rows.
+        i += 28
+        let (bin, w): (u64, f32) = if strong < 0.15 { (12, 0.01) } else {
+            let hue = if most == hr { (hg - hb) / strong + 6.0 } else if most == hg { (hb - hr) / strong + 2.0 } else { (hr - hg) / strong + 4.0 }
+            ((hue * 2.0 + 0.5).to_u64() % 12, strong * strong)
+        }
+        let s = sums[bin]
+        sums[bin] = (s.0 + r * w, s.1 + g * w, s.2 + b * w, s.3 + w)
+    }
+    let best: u64 = 12
+    for k in 0..12 { if sums[k].3 > sums[best].3 { best = k } }
+    let (r, g, b, w) = sums[best]
+    if w == 0.0 { return black() }
+    // White on this much light has a contrast of 7, which leaves room for fainter lines beside the sung one.
+    let shine = (0.2126 * r + 0.7152 * g + 0.0722 * b) / w
+    let k = std.num.min(0.1 / std.num.max(shine, 0.001), 1.0) / w
+    ui.Color.srgb(dark(r * k), dark(g * k), dark(b * k), 1.0)
+}
+
+/// A channel of a picture as an amount of light, about, and back.
+priv fn light(c: u8) -> f32 { let x = c.to_f32() / 255.0; x * x }
+priv fn dark(x: f32) -> u8 { (std.num.min(x, 1.0).sqrt() * 255.0 + 0.5).to_u8() }
+
+/// Serves `inbox` until it is closed, several pictures at a time, ringing `wake` after each one.
+pub fn cover_on(inbox: std.sync.Channel<Want>, painted: std.sync.Channel<Painted>, wake: () -> ()) needs { net.Http, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    let .Some(cache) = std.sys.cache_dir() else { return }
+    let dir = std.path.join(cache, "bleedzer/covers")
+    // A thread that waits for the network inside curl keeps its processor: the other half is for the music and the rest.
+    let hands = std.num.clamp(std.tasks.Tasks.width() / 2, 1, 8)
+    scope {
+        let all = [fork { paint_on(inbox, painted, dir, wake) } for _ in 0..hands]
+        for t in move all { t.join_ok() }
+    }
+}
+
+priv fn paint_on(inbox: std.sync.Channel<Want>, painted: std.sync.Channel<Painted>, dir: str, wake: () -> ()) needs { net.Http, std.sys.Fs } {
+    loop {
+        let w = inbox.recv() catch { std.sync.ChannelClosed => return }
+        let rgba = fetch(w.url, w.size, dir) ?? []
+        round_off(mut rgba, w)
+        let side = w.size
+        let _ = painted.send(Painted { url: w.url.clone(), size: side, rgba, w: side, h: side })
+        wake()
+    }
+}

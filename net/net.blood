@@ -1,0 +1,206 @@
+/// HTTPS.
+namespace net
+
+pub struct Request {
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+pub struct Response {
+    pub status: u32
+    pub body: Vec<u8> = []
+    /// Name and value of each Set-Cookie. They may be secrets.
+    pub cookies: Vec<(str, str)> = []
+    /// Where a redirect that was not followed points, or "".
+    pub location: str = ""
+}
+
+/// `why` never holds the address, a header or a body.
+@derive(Show)
+pub struct Failed { pub why: str }
+
+/// An answer read a piece at a time. Any thread may hold it; closing it drops the transfer.
+pub linear struct Stream {
+    pub status: u32
+    /// The bytes the server said it would send.
+    pub size: Option<u64>
+    priv raw: u64
+    priv rest: Vec<u8>
+    priv at: u64
+}
+
+/// The largest body `send` takes.
+pub const MAX_BODY: u64 = 33_554_432
+
+const CHUNK: u64 = 65_536
+const SEND_TIMEOUT_MS: u64 = 60_000
+
+pub service Http default Http.Live {
+    /// One whole answer, whatever its status.
+    fn send(req: Request) -> Response fails { Failed };
+    /// Returns once the status and headers are in.
+    fn open(req: Request) -> Stream fails { Failed };
+    /// Appends what has arrived, maybe nothing after a short wait; false once it has all been read.
+    fn read(mut s: Stream, mut out: std.bytes.Bytes) -> bool fails { Failed };
+    fn close(move s: Stream);
+}
+
+pub shareable extern service Curl {
+    priv fn open(method: [u8], url: [u8], headers: [u8], body: [u8], total_ms: u64) -> u64 = "bn_open"
+    priv fn status(h: u64) -> u32 = "bn_status"
+    priv fn length(h: u64) -> i64 = "bn_length"
+    priv fn read(h: u64, mut out: [u8]) -> i64 = "bn_read"
+    priv fn cookies(h: u64, mut out: [u8]) -> u64 = "bn_cookies"
+    priv fn why(h: u64, mut out: [u8]) -> u64 = "bn_why"
+    priv fn location(h: u64, mut out: [u8]) -> u64 = "bn_location"
+    priv fn close(h: u64) = "bn_close"
+}
+
+priv fn clean(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+/// Refuses what could smuggle a second header or leave HTTPS.
+priv fn check(req: Request) fails { Failed } {
+    if !std.text.starts_with(req.url, "https://") { fail Failed { why: "only https is allowed" } }
+    if !clean(req.url) || !clean(req.method) || req.method.len() == 0 { fail Failed { why: "bad request line" } }
+    for h in req.headers {
+        if h.0.len() == 0 || std.text.contains(h.0, ":") || !clean(h.0) || !clean(h.1) { fail Failed { why: "bad header" } }
+    }
+}
+
+priv fn joined(headers: Vec<(str, str)>) -> str {
+    let all = ""
+    for h in headers {
+        // curl drops a header written "Name:" and sends an empty one for "Name;".
+        if h.1.len() == 0 { all.push("${h.0};\n") } else { all.push("${h.0}: ${h.1}\n") }
+    }
+    all
+}
+
+/// The pairs in Set-Cookie values, one per line.
+priv fn cookie_pairs(lines: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.text.find_from(lines, "\n", at) ?? lines.len()
+        let line: str = lines[at..end]
+        let pair: str = line[0..(std.text.find(line, ";") ?? line.len())]
+        let eq = std.text.find(pair, "=") ?? 0
+        if eq > 0 {
+            let name: str = pair[0..eq]
+            let value: str = pair[eq + 1..]
+            out.push((name.trim(), value.trim()))
+        }
+        at = end + 1
+    }
+    out
+}
+
+priv fn start(req: Request, total_ms: u64) -> Stream needs { Curl } fails { Failed } {
+    check(req)?
+    let headers = joined(req.headers)
+    let h = Curl.open(req.method, req.url, headers, req.body, total_ms)
+    let status = Curl.status(h)
+    if status == 0 {
+        let why = reason(h)
+        Curl.close(h)
+        fail Failed { why }
+    }
+    let length = Curl.length(h)
+    let size: Option<u64> = if length < 0 { .None } else { .Some(length.to_u64()) }
+    Stream { status, size, raw: h, rest: [], at: 0 }
+}
+
+priv fn reason(h: u64) -> str needs { Curl } {
+    let buf = std.bytes.Bytes.zeroed(200)
+    let n = Curl.why(h, mut buf.slice_mut(0, 200))
+    if n == 0 { return "the connection closed without an answer" }
+    std.text.from_utf8_lossy(buf.view_range(0, if n < 200 { n } else { 200 }))
+}
+
+priv fn pull(h: u64, mut out: std.bytes.Bytes) -> bool needs { Curl } fails { Failed } {
+    let from = out.len()
+    out.resize(from + CHUNK, 0)
+    let n = Curl.read(h, mut out.slice_mut(from, from + CHUNK))
+    out.truncate(from + if n > 0 { n.to_u64() } else { 0 })
+    if n == -2 { fail Failed { why: reason(h) } }
+    n >= 0
+}
+
+priv fn whole(s: Stream, mut body: std.bytes.Bytes) -> Vec<(str, str)> needs { Curl } fails { Failed } {
+    while pull(s.raw, mut body)? {
+        if body.len() > MAX_BODY { fail Failed { why: "the answer is too large" } }
+    }
+    let none: [u8; 1] = [0]
+    let n = Curl.cookies(s.raw, mut none)
+    let lines = std.bytes.Bytes.zeroed(n)
+    let _ = Curl.cookies(s.raw, mut lines.slice_mut(0, n))
+    cookie_pairs(std.text.from_utf8_lossy(lines.view_of()))
+}
+
+priv fn redirect(h: u64) -> str needs { Curl } {
+    let none: [u8; 1] = [0]
+    let n = Curl.location(h, mut none)
+    let url = std.bytes.Bytes.zeroed(n)
+    let _ = Curl.location(h, mut url.slice_mut(0, n))
+    std.text.from_utf8_lossy(url.view_of())
+}
+
+priv fn shut(move s: Stream) -> u64 {
+    let Stream { raw, .. } = s
+    raw
+}
+
+pub layer Http.Live: Http needs { Curl } {
+    fn send(req: Request) -> Response fails { Failed } {
+        let s = start(req, SEND_TIMEOUT_MS)?
+        let status = s.status
+        let body = std.bytes.Bytes.new()
+        let got = try whole(s, mut body)
+        let location = redirect(s.raw)
+        Curl.close(shut(move s))
+        let cookies = got?
+        Response { status, body: body.into_vec(), cookies, location }
+    }
+    fn open(req: Request) -> Stream fails { Failed } { start(req, 0)? }
+    fn read(mut s: Stream, mut out: std.bytes.Bytes) -> bool fails { Failed } { pull(s.raw, mut out)? }
+    fn close(move s: Stream) { Curl.close(shut(move s)) }
+}
+
+/// For tests: answers come from `replies` in order and requests land in `seen`; status 0 is a
+/// network failure. Streams hand out at most `step` bytes a time.
+pub layer Http.Fake(replies: view std.sync.Channel<Response>, seen: view std.sync.Channel<Request>, step: u64): Http {
+    fn send(req: Request) -> Response fails { Failed } { fake(req, replies, seen)? }
+    fn open(req: Request) -> Stream fails { Failed } {
+        let r = fake(req, replies, seen)?
+        let size: Option<u64> = .Some(r.body.len())
+        Stream { status: r.status, size, raw: 0, rest: r.body.clone(), at: 0 }
+    }
+    fn read(mut s: Stream, mut out: std.bytes.Bytes) -> bool fails { Failed } {
+        let left = s.rest.len() - s.at
+        let n = if left < step { left } else { step }
+        out.push_bytes(s.rest.view_of()[s.at..s.at + n])
+        s.at += n
+        n > 0
+    }
+    fn close(move s: Stream) { let _ = shut(move s) }
+}
+
+priv fn fake(req: Request, replies: std.sync.Channel<Response>, seen: std.sync.Channel<Request>) -> Response fails { Failed } {
+    check(req)?
+    let _ = seen.try_send(req.clone())
+    match replies.try_recv() {
+        .Ok(r) => {
+            if r.status == 0 { fail Failed { why: "network down" } }
+            r
+        }
+        .Err(_) => fail Failed { why: "no reply left" }
+    }
+}

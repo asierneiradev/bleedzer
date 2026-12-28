@@ -1,0 +1,198 @@
+/// The thread that has the session: it answers the window's asks, one at a time.
+namespace deezer
+
+priv fn tell(news: std.sync.Channel<model.News>, move n: model.News, wake: () -> ()) {
+    let _ = news.try_send(move n)
+    wake()
+}
+
+priv fn has_newer(line: std.VecDeque<model.Ask>) -> bool {
+    for i in 0..line.len() {
+        if line.get(i) is .Some(a) && (a is .Look(_) || a is .Quit) { return true }
+    }
+    false
+}
+
+/// Returns on `Quit` or when `inbox` is closed. A failure is told and the loop goes on.
+pub fn library_on(inbox: std.sync.Channel<model.Ask>, news: std.sync.Channel<model.News>, wake: () -> ()) needs { net.Http } {
+    let s = Session.open("")
+    let line = std.VecDeque.new<model.Ask>()
+    loop {
+        if line.is_empty() { line.push_back(inbox.recv() catch { std.sync.ChannelClosed => return }) }
+        while inbox.try_recv() is .Ok(a) { line.push_back(move a) }
+        let .Some(ask) = line.pop_front() else { return }
+        if ask is .Look(place) {
+            // On a slow network the person may be several pages ahead by now, or gone.
+            if has_newer(line) { continue }
+            ask = .Open { place: place.clone(), from: 0 }
+        }
+        if !serve(mut s, move ask, news, wake) { return }
+    }
+}
+
+/// Another account, in the same language.
+priv fn Session.reopened(s: Session, arl: str) -> Session {
+    let new = Session.open(arl)
+    new.lang = s.lang
+    new
+}
+
+/// Tells who is here, or that Deezer could not be reached.
+priv fn Session.greet(mut s: Session, news: std.sync.Channel<model.News>, wake: () -> ()) needs { net.Http } fails { Failed } {
+    match try s.account() {
+        .Ok(who) => tell(news, .SignedIn(who.clone()), wake)
+        .Err(e) => {
+            if e.signed_out { fail e.clone() }
+            tell(news, .Offline(e.said(s.lang)), wake)
+        }
+    }
+}
+
+/// False when asked to stop.
+priv fn serve(mut s: Session, move ask: model.Ask, news: std.sync.Channel<model.News>, wake: () -> ()) -> bool needs { net.Http } {
+    let place: Option<model.Place> = .None
+    if ask is .Open { place: p, .. } { place = .Some(p.clone()) }
+    try {
+        match move ask {
+            .SignIn(arl) => {
+                s = s.reopened(arl)
+                s.greet(news, wake)?
+            }
+            .SignInAgain => s.greet(news, wake)?
+            .SignOut => {
+                s = s.reopened("")
+                tell(news, .SignedOut { why: "" }, wake)
+            }
+            .Open { place: at, from } => {
+                let page = s.page(at, from)?
+                if from == 0 {
+                    tell(news, .Here(page), wake)
+                } else {
+                    let model.Page { tracks, .. } = page
+                    tell(news, .More { place: at.clone(), from, tracks }, wake)
+                }
+            }
+            .Words(track) => {
+                let words = s.words(track)?
+                tell(news, .Words { track: track.clone(), words }, wake)
+            }
+            .Love { track, on } => {
+                if (try s.love(track, on)) is .Err(e) {
+                    tell(news, .Loved { track: track.clone(), on: !on }, wake)
+                    fail e.clone()
+                }
+                tell(news, .Done(if on { "Added to Favorites" } else { "Removed from Favorites" }), wake)
+            }
+            .Save { place: what, on } => {
+                if (try s.save(what, on)) is .Err(e) {
+                    tell(news, .Saved { place: what.clone(), on: !on }, wake)
+                    fail e.clone()
+                }
+                let person = what is .Profile(_)
+                tell(news, .Done(if person { if on { "You follow them now" } else { "You no longer follow them" } } else if on { "Saved to your library" } else { "Removed from your library" }), wake)
+            }
+            .AddTo { playlist, tracks } => {
+                let added = s.add_to(playlist, tracks)?
+                tell(news, .Done(if added { "Added to the playlist" } else { "Already in the playlist" }), wake)
+            }
+            .RemoveFrom { playlist, tracks } => {
+                match try s.remove_from(playlist, tracks) {
+                    .Ok(_) => tell(news, .Done("Removed from the list"), wake)
+                    .Err(e) => {
+                        // The window took the rows away already: show the list as Deezer has it.
+                        if !e.signed_out { tell(news, .Here(s.page(.Playlist(playlist.clone()), 0)?), wake) }
+                        fail Failed { why: e.why.clone(), with: e.with.clone(), signed_out: e.signed_out, code: e.code.clone() }
+                    }
+                }
+            }
+            .NewPlaylist { title, about, kind, tracks } => {
+                s.new_playlist(title, about, kind, tracks)?
+                tell(news, .Done("Playlist created"), wake)
+                tell(news, .Here(s.page(.Playlists, 0)?), wake)
+            }
+            .Refill { place: at, from } => {
+                // A queue that could not grow is not the person's concern; a session that ran out is.
+                let got = try s.page(at, from)
+                match move got {
+                    .Ok(page) => {
+                        let model.Page { tracks, total, .. } = page
+                        // A total of 0 is how the player hears of a failure, so an end never says it.
+                        let total = std.num.max(total, from + tracks.len())
+                        tell(news, .Refilled { place: at.clone(), from, tracks, total }, wake)
+                    }
+                    .Err(e) => {
+                        tell(news, .Refilled { place: at.clone(), from, tracks: [], total: 0 }, wake)
+                        if e.signed_out { fail e.clone() }
+                    }
+                }
+            }
+            .EditPlaylist { id, title, about, kind } => {
+                s.edit_playlist(id, title, about, kind)?
+                tell(news, .Done("Playlist updated"), wake)
+                tell(news, .Here(s.page(.Playlists, 0)?), wake)
+                tell(news, .Here(s.page(.Playlist(id.clone()), 0)?), wake)
+            }
+            .DeletePlaylist(id) => {
+                s.delete_playlist(id)?
+                tell(news, .Done("Playlist deleted"), wake)
+                tell(news, .Deleted(id.clone()), wake)
+                tell(news, .Here(s.page(.Playlists, 0)?), wake)
+            }
+            .Dislike(track) => {
+                s.dislike(track)?
+                tell(news, .Done("We won't recommend it to you again"), wake)
+            }
+            .Suggest(of) => {
+                let words = s.suggest(of)
+                tell(news, .Suggested { of: of.clone(), words }, wake)
+            }
+            .Link(link) => tell(news, .Go(s.follow(link)?), wake)
+            // The window's thread opens the browser: this one has no desktop to do it with.
+            .BeginSignIn | .CancelSignIn | .Visit(_) | .Look(_) => {}
+            // The bell stays as it was when these fail, unless it is that the session ran out.
+            .Notices => match try s.notices() {
+                .Ok(list) => tell(news, .Notices(list), wake)
+                .Err(e) => if e.signed_out { fail e.clone() }
+            }
+            .NoticeRead(id) => { if (try s.notice_read(id)) is .Err(e) { if e.signed_out { fail e.clone() } } }
+            .Ban { id, artist, on } => {
+                if (try s.ban(id, if artist { .Artist } else { .Track }, on)) is .Err(e) {
+                    // The window took it away already: show the list as Deezer has it.
+                    if !e.signed_out { tell(news, .Here(s.page(.Taste { artists: artist, out: !on }, 0)?), wake) }
+                    fail e.clone()
+                }
+                tell(news, .Done(if on { "It will no longer count toward your recommendations" } else { "We can recommend it to you again" }), wake)
+            }
+            .Set(change) => {
+                if (try s.set_own(change)) is .Err(e) {
+                    // The window shows it changed already: show it as Deezer has it.
+                    if !e.signed_out { if (try s.page(.Account, 0)) is .Ok(page) { tell(news, .Here(page.clone()), wake) } }
+                    fail e.clone()
+                }
+                if change is .Who { .. } { tell(news, .Here(s.page(.Account, 0)?), wake) }
+                tell(news, .Done(match change {
+                    .Who { .. } => "Your details have been saved",
+                    .Country(_) | .Explicit(_) => "Saved. It may take a few hours to show",
+                    .Optin(o) if o.confirm.len() > 0 => "Saved. You may get an email to confirm it",
+                    .Device(_) => "Device removed",
+                    _ => "Saved",
+                }), wake)
+            }
+            .Speak(lang) => s.lang = lang
+            .Quit => return false
+        }
+    } catch {
+        Failed { why, with, signed_out, code, .. } => {
+            // A pasted link may name something that is not there.
+            if code == "DATA_ERROR" && place is .Some(.Album(_) | .Artist(_) | .Playlist(_) | .Show(_)) { why = "That isn't on Deezer" }
+            why = s.lang.fill(why, [with])
+            if signed_out {
+                s = s.reopened("")
+                tell(news, .SignedOut { why }, wake)
+            } else {
+                tell(news, .Failed { place, why }, wake)
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,7 @@
+/// Deezer's own servers, as its web player uses them.
+namespace deezer
+
+/// The address to open in the browser; it ends in `deezer://autolog/<arl>`.
+pub const LOGIN: str = "https://account.deezer.com/en/login/?source=electron&redirect_uri=https://www.deezer.com/desktop/login/electron/callback?source=electron"
+
+pub const GATEWAY: str = "https://www.deezer.com/ajax/gw-light.php"
